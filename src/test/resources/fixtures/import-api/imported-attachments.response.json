@@ -1,0 +1,13 @@
+{
+  "attachments": [
+    {
+      "attachmentId": -1,
+      "pageId": -1,
+      "importKey": "confluence-dc:wiki.example.com:att-1",
+      "filename": "a.txt",
+      "sizeBytes": 3,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "nextAfter": null
+}

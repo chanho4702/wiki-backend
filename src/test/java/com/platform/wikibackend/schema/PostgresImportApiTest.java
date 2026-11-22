@@ -42,6 +42,7 @@ class PostgresImportApiTest extends PostgresTestSupport {
     @Autowired ImportUploadService uploads;
     @Autowired WikiImportService imports;
     @Autowired ImportSpaceService importSpaces;
+    @Autowired com.platform.wikibackend.page.TrashService trash;
 
     long spaceId;
     long pageId;
@@ -122,6 +123,36 @@ class PostgresImportApiTest extends PostgresTestSupport {
         assertThat(jdbc.queryForObject("select import_history_slots from page where id = ?", Integer.class, id))
                 .isEqualTo(2);
         assertThat(importSpaces.stats(spaceId).revisionCount()).isEqualTo(2); // 1번 자리 + 현재본(3)
+    }
+
+    @Test
+    void 원본_삭제_전파와_대조_키셋이_운영_스키마에서_돈다() {
+        String key = "pg-trash-" + SEQ.incrementAndGet();
+        long id = imports.createPage(ACTOR, new WikiImportRequests.CreatePage(spaceId, null, key, null, "지울 문서", "",
+                Instant.parse("2020-01-01T00:00:00Z"), Instant.parse("2021-01-01T00:00:00Z"), null, "원본", null, null,
+                List.of(), null, 0)).pageId();
+        byte[] bytes = "pg".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        imports.registerRaw(ACTOR, id, "a.txt", sha(bytes), key + ":att", bytes.length,
+                new java.io.ByteArrayInputStream(bytes));
+
+        assertThat(importSpaces.importedPages(spaceId, null, null).pages())
+                .extracting(WikiImportResponses.ImportedPageItem::importKey).contains(key);
+        assertThat(importSpaces.importedAttachments(spaceId, null, null).attachments())
+                .extracting(WikiImportResponses.ImportedAttachmentItem::importKey).containsExactly(key + ":att");
+
+        assertThat(trash.trashImported(ACTOR, id, key, false).outcome()).isEqualTo("TRASHED");
+        assertThat(trash.trashImported(ACTOR, id, key, false).outcome()).isEqualTo("ALREADY_TRASHED");
+        assertThat(importSpaces.importedPages(spaceId, null, null).pages())
+                .extracting(WikiImportResponses.ImportedPageItem::pageId).doesNotContain(id);
+        assertThat(importSpaces.stats(spaceId).attachmentCount()).isZero(); // 휴지통 문서의 첨부는 세지 않는다
+    }
+
+    private static String sha(byte[] b) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(b));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static <T> List<T> runTwice(Callable<T> call) throws Exception {

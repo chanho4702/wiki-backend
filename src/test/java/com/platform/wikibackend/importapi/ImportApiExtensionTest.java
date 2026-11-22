@@ -76,6 +76,7 @@ class ImportApiExtensionTest {
     @Autowired RecordingEventPublisher events;
     @Autowired ImportBulkhead bulkhead;
     @Autowired WikiImportService service;
+    @Autowired com.platform.wikibackend.repository.PageRepository pagesRepo;
 
     MockMvc mvc;
     long spaceId;
@@ -371,6 +372,116 @@ class ImportApiExtensionTest {
         assertThat(info.path("revisionKeepCount").asInt()).isEqualTo(5);
         assertThat(info.path("usableBytes").asLong()).isPositive();
         assertShape(info, fixture("storage-info.response.json"));
+    }
+
+    // ── 원본 삭제 전파(W6) ──
+
+    @Test
+    void 이관_문서를_휴지통으로_보내면_하위는_부모_자리로_올라가고_색인_이벤트만_나가며_재요청은_ALREADY_TRASHED() throws Exception {
+        long parent = createWithSlots(0, "trash-parent");
+        long child = createChild(parent, "trash-child");
+        events.reset();
+        long notificationsBefore = jdbc.queryForObject("select count(*) from notification", Long.class);
+
+        JsonNode trashed = body(mvc.perform(internal(post(BASE + "/pages/{id}/trash", parent))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedImportKey\":\"trash-parent\"}"))
+                .andExpect(status().isOk()));
+
+        assertThat(trashed.path("outcome").asText()).isEqualTo("TRASHED");
+        assertThat(trashed.path("trashedIds")).extracting(JsonNode::asLong).containsExactly(parent);
+        assertThat(trashed.path("promotedIds")).extracting(JsonNode::asLong).containsExactly(child);
+        assertShape(trashed, fixture("trash-page.response.json"));
+        assertThat(jdbc.queryForObject("select deleted_at is not null from page where id = ?", Boolean.class, parent)).isTrue();
+        assertThat(jdbc.queryForObject("select parent_id from page where id = ?", Long.class, child)).isNull();
+        assertThat(events.events).extracting(EventEnvelope::getPayloadCase).containsExactlyInAnyOrder(
+                EventEnvelope.PayloadCase.PAGE_DELETED, EventEnvelope.PayloadCase.PAGE_UPDATED);
+        assertThat(jdbc.queryForObject("select count(*) from notification", Long.class)).isEqualTo(notificationsBefore);
+
+        JsonNode again = postJson("/pages/" + parent + "/trash", fixture("trash-page.request.json").put("expectedImportKey", "trash-parent"));
+        assertThat(again.path("outcome").asText()).isEqualTo("ALREADY_TRASHED");
+    }
+
+    @Test
+    void 사람이_만든_문서와_키가_다른_요청은_409_cascade에_사람_하위가_있으면_아무것도_지우지_않는다() throws Exception {
+        long human = pagesRepo.save(com.platform.wikibackend.domain.Page.of(spaceId, null, "사람 문서", "", ACTOR)).getId();
+        mvc.perform(internal(post(BASE + "/pages/{id}/trash", human))).andExpect(status().isConflict());
+
+        long parent = createWithSlots(0, "cascade-parent");
+        mvc.perform(internal(post(BASE + "/pages/{id}/trash", parent))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"expectedImportKey\":\"다른-키\"}"))
+                .andExpect(status().isConflict());
+
+        long importedChild = createChild(parent, "cascade-child");
+        com.platform.wikibackend.domain.Page humanChild =
+                com.platform.wikibackend.domain.Page.of(spaceId, importedChild, "사람 하위", "", ACTOR);
+        long humanChildId = pagesRepo.save(humanChild).getId();
+        mvc.perform(internal(post(BASE + "/pages/{id}/trash", parent))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"cascade\":true}"))
+                .andExpect(status().isConflict());
+        assertThat(jdbc.queryForObject("select count(*) from page where deleted_at is not null and id in (?, ?, ?)",
+                Long.class, parent, importedChild, humanChildId)).isZero();
+
+        jdbc.update("update page set parent_id = null where id = ?", humanChildId);
+        JsonNode cascaded = body(mvc.perform(internal(post(BASE + "/pages/{id}/trash", parent))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"cascade\":true}"))
+                .andExpect(status().isOk()));
+        assertThat(cascaded.path("trashedIds")).extracting(JsonNode::asLong).containsExactly(parent, importedChild);
+
+        mvc.perform(internal(post(BASE + "/pages/{id}/trash", 9_999_999L))).andExpect(status().isNotFound());
+    }
+
+    // ── 대조 키셋(W5) ──
+
+    @Test
+    void 이관_문서_키셋은_살아_있는_이관_문서만_id순으로_나눠_준다() throws Exception {
+        long a = createWithSlots(0, "list-a");
+        long b = createWithSlots(0, "list-b");
+        long gone = createWithSlots(0, "list-gone");
+        jdbc.update("update page set deleted_at = now() where id = ?", gone);
+        pagesRepo.save(com.platform.wikibackend.domain.Page.of(spaceId, null, "사람 문서", "", ACTOR));
+
+        JsonNode first = getJson("/spaces/" + spaceId + "/imported-pages?limit=1");
+        assertThat(first.path("pages")).extracting(p -> p.path("pageId").asLong()).containsExactly(a);
+        JsonNode second = getJson("/spaces/" + spaceId + "/imported-pages?limit=1&after=" + first.path("nextAfter").asLong());
+        assertThat(second.path("pages")).extracting(p -> p.path("importKey").asText()).containsExactly("list-b");
+        assertThat(second.path("nextAfter").isNull()).isTrue();
+        assertShape(second, fixture("imported-pages.response.json"));
+        assertThat(b).isGreaterThan(a);
+    }
+
+    @Test
+    void 이관_첨부_키셋은_원장에_키가_있는_확정_첨부만_준다() throws Exception {
+        long pageId = createWithSlots(0);
+        byte[] keyed = "keyed".getBytes(StandardCharsets.UTF_8);
+        byte[] plain = "plain".getBytes(StandardCharsets.UTF_8);
+        mvc.perform(internal(put(BASE + "/pages/{id}/attachments/raw", pageId))
+                        .header(InternalApi.IMPORT_KEY_HEADER, "att-key-1")
+                        .header("X-Content-Sha256", sha256(keyed)).header("X-Filename", "k.txt")
+                        .contentType(MediaType.APPLICATION_OCTET_STREAM).content(keyed))
+                .andExpect(status().isOk());
+        mvc.perform(internal(put(BASE + "/pages/{id}/attachments/raw", pageId))
+                        .header("X-Content-Sha256", sha256(plain)).header("X-Filename", "p.txt")
+                        .contentType(MediaType.APPLICATION_OCTET_STREAM).content(plain))
+                .andExpect(status().isOk());
+
+        JsonNode listed = getJson("/spaces/" + spaceId + "/imported-attachments");
+
+        assertThat(listed.path("attachments")).hasSize(1);
+        JsonNode item = listed.path("attachments").get(0);
+        assertThat(item.path("importKey").asText()).isEqualTo("att-key-1");
+        assertThat(item.path("sha256").asText()).isEqualTo(sha256(keyed));
+        assertThat(item.path("pageId").asLong()).isEqualTo(pageId);
+        assertShape(listed, fixture("imported-attachments.response.json"));
+    }
+
+    private long createChild(long parentId, String importKey) throws Exception {
+        ObjectNode body = fixture("create-page-history-slots.request.json");
+        body.put("spaceId", spaceId);
+        body.put("parentId", parentId);
+        body.put("historySlots", 0);
+        body.put("importKey", importKey);
+        return postJson("/pages", body).path("pageId").asLong();
     }
 
     // ── 도우미 ──

@@ -175,6 +175,61 @@ public class ImportSpaceService {
         return sent;
     }
 
+    /** 대조용 키셋 — 스페이스의 살아 있는 이관 문서(import_key 있음). 엔진이 자기 원장(object map)과 맞춰 본다. */
+    public WikiImportResponses.ImportedPages importedPages(long spaceId, Long after, Integer limit) {
+        int size = keysetLimit(limit);
+        return readOnly.execute(status -> {
+            requireSpace(spaceId);
+            List<Page> rows = em.createQuery("""
+                            select p from Page p
+                             where p.spaceId = :s and p.importKey is not null and p.id > :after
+                             order by p.id
+                            """, Page.class)
+                    .setParameter("s", spaceId).setParameter("after", after == null ? 0L : after)
+                    .setMaxResults(size + 1).getResultList();
+            boolean more = rows.size() > size;
+            List<Page> page = more ? rows.subList(0, size) : rows;
+            return new WikiImportResponses.ImportedPages(page.stream()
+                    .map(p -> new WikiImportResponses.ImportedPageItem(p.getId(), p.getImportKey(), p.getParentId(),
+                            p.getTitle(), p.getType(), p.getVersion(), p.getUpdatedAt()))
+                    .toList(), more ? page.get(page.size() - 1).getId() : null);
+        });
+    }
+
+    /** 대조용 키셋 — 스페이스의 확정 첨부 중 멱등 원장(import_origin)에 키가 있는 것. 첨부 id 오름차순. */
+    public WikiImportResponses.ImportedAttachments importedAttachments(long spaceId, Long after, Integer limit) {
+        int size = keysetLimit(limit);
+        return readOnly.execute(status -> {
+            requireSpace(spaceId);
+            List<Object[]> rows = em.createQuery("""
+                            select a, o.importKey from Attachment a, ImportOrigin o
+                             where o.kind = :kind and o.targetId = a.id
+                               and a.lifecycleStatus = :confirmed and a.id > :after
+                               and a.pageId in (select p.id from Page p where p.spaceId = :s)
+                             order by a.id
+                            """, Object[].class)
+                    .setParameter("kind", ImportOrigin.Kind.ATTACHMENT)
+                    .setParameter("confirmed", AttachmentLifecycleStatus.CONFIRMED)
+                    .setParameter("s", spaceId).setParameter("after", after == null ? 0L : after)
+                    .setMaxResults(size + 1).getResultList();
+            boolean more = rows.size() > size;
+            List<Object[]> page = more ? rows.subList(0, size) : rows;
+            List<WikiImportResponses.ImportedAttachmentItem> items = page.stream().map(r -> {
+                Attachment a = (Attachment) r[0];
+                return new WikiImportResponses.ImportedAttachmentItem(a.getId(), a.getPageId(), (String) r[1],
+                        a.getFilename(), a.getSizeBytes(), a.getChecksumSha256());
+            }).toList();
+            return new WikiImportResponses.ImportedAttachments(items,
+                    more ? ((Attachment) page.get(page.size() - 1)[0]).getId() : null);
+        });
+    }
+
+    private static int keysetLimit(Integer limit) {
+        int size = limit == null ? 500 : limit;
+        if (size < 1 || size > 1000) throw new IllegalArgumentException("limit은 1~1000이어야 합니다");
+        return size;
+    }
+
     private long count(String jpql, long spaceId) {
         return em.createQuery(jpql, Long.class).setParameter("s", spaceId).getSingleResult();
     }

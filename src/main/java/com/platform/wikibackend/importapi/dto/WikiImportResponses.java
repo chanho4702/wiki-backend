@@ -180,6 +180,26 @@ public final class WikiImportResponses {
                              long attachmentBytes, long commentCount, long revisionCount, long openUploadSessions) {
     }
 
+    /** POST /pages/{id}/trash — outcome TRASHED / ALREADY_TRASHED. trashedIds는 루트 먼저(cascade면 하위 포함). */
+    public record PageTrashed(long pageId, String outcome, List<Long> trashedIds, List<Long> promotedIds) {
+    }
+
+    /** GET /spaces/{id}/imported-pages — 대조용 키셋(살아 있는 이관 문서, id 오름차순). */
+    public record ImportedPages(List<ImportedPageItem> pages, Long nextAfter) {
+    }
+
+    public record ImportedPageItem(long pageId, String importKey, Long parentId, String title, PageType type,
+                                   int version, Instant updatedAt) {
+    }
+
+    /** GET /spaces/{id}/imported-attachments — 대조용 키셋(원장에 키가 있는 확정 첨부, 첨부 id 오름차순). */
+    public record ImportedAttachments(List<ImportedAttachmentItem> attachments, Long nextAfter) {
+    }
+
+    public record ImportedAttachmentItem(long attachmentId, long pageId, String importKey, String filename,
+                                         long sizeBytes, String sha256) {
+    }
+
     /** POST /spaces/{id}/reindex — 202. */
     public record ReindexQueued(long spaceId, long pageCount, long attachmentCount, String status) {
     }

@@ -6,6 +6,7 @@ import com.platform.wikibackend.importapi.dto.WikiImportResponses;
 import io.swagger.v3.oas.annotations.Hidden;
 import lombok.RequiredArgsConstructor;
 import com.platform.wikibackend.importapi.upload.ImportUploadService;
+import com.platform.wikibackend.page.TrashService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -43,6 +44,7 @@ public class WikiImportController {
     private final WikiImportService service;
     private final ImportUploadService uploads;
     private final ImportSpaceService spacesService;
+    private final TrashService trash;
 
     @PostMapping("/pages")
     public WikiImportResponses.PageWritten createPage(@RequestHeader(name = InternalApi.ACTOR_HEADER,
@@ -233,6 +235,34 @@ public class WikiImportController {
                                                                 required = false) String actor,
                                                         @RequestBody WikiImportRequests.CreateSpace req) {
         return spacesService.create(actorId(actor), req);
+    }
+
+    /** 원본 삭제 전파(WIKI-2 W6, E-2.13) — 이관 문서만, 휴지통으로(복구 가능), 멱등. */
+    @PostMapping("/pages/{pageId}/trash")
+    public WikiImportResponses.PageTrashed trashPage(@RequestHeader(name = InternalApi.ACTOR_HEADER,
+                                                             required = false) String actor,
+                                                     @PathVariable long pageId,
+                                                     @RequestBody(required = false) WikiImportRequests.TrashPage req) {
+        long actorId = actorId(actor);
+        TrashService.ImportedTrash result = trash.trashImported(actorId, pageId,
+                req == null ? null : req.expectedImportKey(), req != null && Boolean.TRUE.equals(req.cascade()));
+        return new WikiImportResponses.PageTrashed(result.pageId(), result.outcome(), result.trashedIds(),
+                result.promotedIds());
+    }
+
+    @GetMapping("/spaces/{spaceId}/imported-pages")
+    public WikiImportResponses.ImportedPages importedPages(@PathVariable long spaceId,
+                                                           @RequestParam(name = "after", required = false) Long after,
+                                                           @RequestParam(name = "limit", required = false) Integer limit) {
+        return spacesService.importedPages(spaceId, after, limit);
+    }
+
+    @GetMapping("/spaces/{spaceId}/imported-attachments")
+    public WikiImportResponses.ImportedAttachments importedAttachments(
+            @PathVariable long spaceId,
+            @RequestParam(name = "after", required = false) Long after,
+            @RequestParam(name = "limit", required = false) Integer limit) {
+        return spacesService.importedAttachments(spaceId, after, limit);
     }
 
     @GetMapping("/spaces/{spaceId}/stats")

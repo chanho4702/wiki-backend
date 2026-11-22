@@ -1,0 +1,14 @@
+{
+  "pages": [
+    {
+      "pageId": -1,
+      "importKey": "confluence-dc:wiki.example.com:20001",
+      "parentId": null,
+      "title": "긴 이력 문서",
+      "type": "page",
+      "version": 1,
+      "updatedAt": "2021-08-09T10:11:12Z"
+    }
+  ],
+  "nextAfter": null
+}

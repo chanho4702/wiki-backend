@@ -1,5 +1,6 @@
 package com.platform.wikibackend.page;
 
+import com.platform.common.error.ConflictException;
 import com.platform.common.error.NotFoundException;
 import com.platform.wikibackend.domain.Page;
 import com.platform.wikibackend.domain.PageType;
@@ -51,6 +52,8 @@ public class TrashService {
     private final com.platform.wikibackend.audit.AuditService audit;
     private final EffectivePermissionService effective;
     private final EventRelay events;
+    private final PageStructure structure;
+    private final com.platform.wikibackend.collaboration.CollaborationAccessChange collaborationAccess;
 
     @Transactional(readOnly = true)
     public List<TrashItem> list(long userId, long spaceId) {
@@ -254,5 +257,74 @@ public class TrashService {
         for (int from = 0; from < ids.size(); from += PageDataPurger.CHUNK) {
             pages.deleteAllByIdIncludingTrashed(ids.subList(from, Math.min(ids.size(), from + PageDataPurger.CHUNK)));
         }
+    }
+
+    // ── 이관 델타의 원본 삭제 전파(WIKI-2 W6, 계약 E-2.13) ──
+
+    /** 결과 — outcome: TRASHED(이번에 보냄) / ALREADY_TRASHED(이미 휴지통 — 아무것도 하지 않음). */
+    public record ImportedTrash(long pageId, String outcome, List<Long> trashedIds, List<Long> promotedIds) {
+        public static final String TRASHED = "TRASHED";
+        public static final String ALREADY_TRASHED = "ALREADY_TRASHED";
+    }
+
+    /**
+     * 원본에서 지워진(엔진이 두 번의 전체 스캔과 관리자 승인으로 확정한) 이관 문서를 휴지통으로 보낸다. 복구 가능하고 영구
+     * 삭제는 하지 않는다(D-07). 권한 검사·알림은 없고 색인 이벤트(pageDeleted, 올린 자식은 pageUpdated)만 나간다.
+     *
+     * 사람 문서를 지우는 우회로가 되지 않게: 대상은 import_key가 있는 문서뿐이고, expectedImportKey가 오면 일치해야 한다
+     * (엔진 원장의 page id가 그 사이 다른 문서를 가리키게 된 사고를 막는다). 휴지통 행까지 봐야 멱등이 되므로 여기(@SQLRestriction
+     * 우회는 TrashService에서만)에 둔다.
+     *
+     * 하위 문서: 기본은 부모 자리로 올린다(PROMOTE) — 하위가 원본에 살아 있으면 그대로 남아야 하고, 지워졌다면 엔진이 따로
+     * 지운다. cascade=true면 함께 휴지통으로 보내되, 사람이 만든(import_key 없는) 하위가 하나라도 있으면 거부(409)한다.
+     */
+    public ImportedTrash trashImported(long actorId, long pageId, String expectedImportKey, boolean cascade) {
+        Page any = pages.findAnyById(pageId).orElseThrow(() -> new NotFoundException("페이지 없음: " + pageId));
+        if (any.getImportKey() == null) {
+            throw new ConflictException("이관 문서가 아니라 이관 경로로는 휴지통에 보낼 수 없습니다: " + pageId);
+        }
+        if (expectedImportKey != null && !expectedImportKey.isBlank()
+                && !expectedImportKey.trim().equals(any.getImportKey())) {
+            throw new ConflictException("문서의 이관 키가 요청과 다릅니다: " + pageId);
+        }
+        if (any.getDeletedAt() != null) {
+            return new ImportedTrash(pageId, ImportedTrash.ALREADY_TRASHED, List.of(), List.of());
+        }
+        Page p = pages.findByIdForUpdate(pageId).orElseThrow(() -> new NotFoundException("페이지 없음: " + pageId));
+        List<Long> trashed = new ArrayList<>();
+        List<Long> promoted = new ArrayList<>();
+        List<Page> children = pages.findByParentId(pageId);
+        if (!children.isEmpty()) {
+            if (cascade) {
+                List<Page> subtree = structure.collectSubtree(pageId).stream()
+                        .filter(d -> !d.getId().equals(pageId)).toList();
+                if (subtree.stream().anyMatch(d -> d.getImportKey() == null)) {
+                    throw new ConflictException(
+                            "사람이 만든 하위 문서가 있어 함께 휴지통에 보낼 수 없습니다: " + pageId);
+                }
+                for (Page d : subtree) {
+                    d.moveToTrash(actorId, false);
+                    events.afterCommit(WikiEvents.pageDeleted(actorId, d.getId(), d.getSpaceId()));
+                    trashed.add(d.getId());
+                }
+            } else {
+                long nextOrder = pages.findMaxSortOrder(p.getSpaceId(), p.getParentId());
+                for (Page child : children) {
+                    child.rankTo(p.getParentId(), ++nextOrder);
+                    events.afterCommit(WikiEvents.pageUpdated(actorId, child));
+                    promoted.add(child.getId());
+                }
+                pages.saveAll(children);
+            }
+        }
+        audit.recordPage(actorId, com.platform.wikibackend.domain.AuditAction.PAGE_TRASHED, p, "import:page.trash");
+        p.moveToTrash(actorId, true);
+        events.afterCommit(WikiEvents.pageDeleted(actorId, p.getId(), p.getSpaceId()));
+        trashed.add(0, pageId);
+        // 열린 공동 편집 세션이 권한을 다시 확인하게(일반 삭제와 같다) — 올린 자식은 제한 상속 체인이 바뀌었다.
+        List<Long> touched = new ArrayList<>(trashed);
+        touched.addAll(promoted);
+        collaborationAccess.afterCommit(touched);
+        return new ImportedTrash(pageId, ImportedTrash.TRASHED, trashed, promoted);
     }
 }

@@ -158,6 +158,13 @@ public final class WikiImportRequests {
     public record PagesExist(List<Long> ids, List<String> importKeys) {
     }
 
+    /**
+     * POST /pages/{id}/trash — 원본 삭제 전파(W6). expectedImportKey가 오면 문서의 키와 같아야 한다. cascade=true면 하위도
+     * 함께(사람이 만든 하위가 있으면 409), 기본은 하위를 부모 자리로 올린다.
+     */
+    public record TrashPage(String expectedImportKey, Boolean cascade) {
+    }
+
     /** POST /spaces — 키 멱등. */
     public record CreateSpace(String key, String name, String description) {
     }

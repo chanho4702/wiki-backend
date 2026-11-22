@@ -59,3 +59,5 @@ CREATE TABLE import_origin (
     created_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
     CONSTRAINT uq_import_origin_kind_key UNIQUE (kind, import_key)
 );
+-- 대조 리포트(GET /spaces/{id}/imported-attachments)가 첨부 id에서 원장을 찾는다.
+CREATE INDEX idx_import_origin_kind_target ON import_origin (kind, target_id);
