@@ -6,6 +6,10 @@
     "proxy"
   ],
   "defaultUploadMode": "proxy",
+  "uploadModeReason": "LOCAL 저장소 — presigned 대상이 없다",
+  "uploadModeCheckedAt": "2026-11-23T00:00:00Z",
+  "presignOrigin": null,
+  "presignTtlSeconds": 900,
   "maxAttachmentBytes": 53687091200,
   "rawMaxBytes": 16777216,
   "partSizeBytes": 16777216,

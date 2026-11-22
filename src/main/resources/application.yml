@@ -125,6 +125,8 @@ platform:
         # 테스트 에뮬레이터(s3mock)인가 — 이관 프리플라이트가 2TB 잡에 경고를 낸다(WIKI-2 D-14).
         # 비우면 endpoint에 "s3mock"이 들어 있는지로 추정한다.
         emulator: ${WIKI_S3_EMULATOR:}
+        # presigned 파트 URL을 서명할 endpoint — 이관 엔진이 닿는 주소(비면 endpoint). 서명에 호스트가 들어간다.
+        presign-endpoint: ${WIKI_S3_PRESIGN_ENDPOINT:}
     import:
       # 이관 import 경로 전용 한도(WIKI-2). 사용자 업로드 상한(WIKI_MAX_ATTACHMENT_MB·multipart)과 별개다 —
       # 내부 경로는 게이트웨이·nginx를 거치지 않는다(엔진 → WIKI_BACKEND_URI 직통).
@@ -135,6 +137,10 @@ platform:
       max-concurrent: ${WIKI_IMPORT_MAX_CONCURRENT:16}
       retry-after-seconds: ${WIKI_IMPORT_RETRY_AFTER_SECONDS:2}
       upload:
+        # auto(기본): S3면 presign 왕복 프로브가 성공할 때 presigned(바이트가 위키를 지나지 않음), 아니면 proxy로 강등.
+        # presigned: 강제(프로브 실패 시 그래도 proxy로 강등). proxy: 항상 위키 중계. LOCAL 저장소는 늘 proxy.
+        mode: ${WIKI_IMPORT_UPLOAD_MODE:auto}
+        presign-ttl: ${WIKI_IMPORT_PRESIGN_TTL:PT15M}
         # 미완료 세션 TTL(마지막 파트 기준). 지나면 정리 작업이 저장소 multipart를 Abort한다.
         session-ttl: ${WIKI_IMPORT_UPLOAD_SESSION_TTL:PT72H}
         verify-threads: ${WIKI_IMPORT_UPLOAD_VERIFY_THREADS:2}

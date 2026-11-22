@@ -152,6 +152,51 @@ class S3AttachmentStorageIntegrationTest {
         }
     }
 
+    /**
+     * presigned 파트(WIKI-2 D-01)가 운영 저장소(s3mock)에서 왕복하는가 — 서명 URL로 PUT, ListParts로 진행 확인, 완료.
+     * 이 결과가 storage-info의 모드 판정(프로브)과 같아야 한다(UploadModeResolver가 같은 왕복을 한다).
+     */
+    @Test
+    void presigned_파트를_HTTP로_올리고_ListParts로_확인한_뒤_완료한다() throws Exception {
+        URI endpoint = URI.create("http://" + S3MOCK.getHost() + ":" + S3MOCK.getMappedPort(9090));
+        try (S3Client client = newClient(endpoint);
+             S3PartPresigner presigner = new S3PartPresigner(software.amazon.awssdk.services.s3.presigner.S3Presigner.builder()
+                     .endpointOverride(endpoint).region(Region.AP_NORTHEAST_2)
+                     .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
+                     .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
+                     .build(), endpoint)) {
+            client.createBucket(b -> b.bucket("wiki-presign"));
+            S3AttachmentStorage storage = new S3AttachmentStorage(client, "wiki-presign");
+            long part = 5L * 1024 * 1024;
+            long size = part + 100;
+            MultipartTarget target = storage.beginMultipart(null);
+            java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
+            for (int n = 1; n <= 2; n++) {
+                long offset = (n - 1) * part;
+                long length = n == 1 ? part : size - part;
+                PresignedPart url = presigner.presign(target, n, length, java.time.Duration.ofMinutes(5));
+                java.net.http.HttpRequest.Builder req = java.net.http.HttpRequest.newBuilder(URI.create(url.url()))
+                        .PUT(java.net.http.HttpRequest.BodyPublishers.fromPublisher(
+                                java.net.http.HttpRequest.BodyPublishers.ofInputStream(
+                                        () -> com.platform.wikibackend.support.SyntheticBytes.slice(21, offset, length)),
+                                length));
+                url.headers().forEach(req::header);
+                java.net.http.HttpResponse<String> res = http.send(
+                        req.build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString());
+                assertThat(res.statusCode()).as("presigned PUT 응답: " + res.body()).isEqualTo(200);
+            }
+            List<UploadedPart> parts = storage.listParts(target);
+            assertThat(parts).extracting(UploadedPart::partNumber).containsExactly(1, 2);
+            assertThat(parts).extracting(UploadedPart::sizeBytes).containsExactly(part, size - part);
+
+            StoredObject stored = storage.completeMultipart(target, parts.stream()
+                    .map(p -> new CompletedPart(p.partNumber(), p.etag())).toList());
+            assertThat(storage.open(stored.bucket(), stored.key(), stored.version()).contentLength()).isEqualTo(size);
+            assertThat(presigner.origin()).isEqualTo(endpoint.toString());
+        }
+    }
+
     private static S3Client newClient(URI endpoint) {
         return S3Client.builder()
                 .endpointOverride(endpoint)

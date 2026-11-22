@@ -128,9 +128,13 @@ public final class WikiImportResponses {
                                long receivedBytes) {
     }
 
-    /** GET /storage-info — 저장소 좌표·자격증명은 싣지 않는다. */
+    /**
+     * GET /storage-info — 저장소 좌표·자격증명은 싣지 않는다. uploadModes·defaultUploadMode·uploadModeReason은
+     * 위키의 presign 왕복 프로브 결과다(UploadModeResolver) — proxy로 강등됐으면 그 사유가 reason에 있다.
+     */
     public record StorageInfo(String writeBackend, boolean emulator, boolean multipart, List<String> uploadModes,
-                              String defaultUploadMode, long maxAttachmentBytes, long rawMaxBytes,
+                              String defaultUploadMode, String uploadModeReason, Instant uploadModeCheckedAt,
+                              String presignOrigin, long presignTtlSeconds, long maxAttachmentBytes, long rawMaxBytes,
                               long partSizeBytes, long minPartSizeBytes, long maxPartSizeBytes, int maxParts,
                               long sessionTtlSeconds, int importConcurrency, int revisionKeepCount,
                               Long usableBytes) {

@@ -55,7 +55,9 @@ import java.util.regex.Pattern;
 @Slf4j
 public class ImportUploadService {
 
-    public static final String MODE_PROXY = "proxy";
+    public static final String MODE_PROXY = UploadModeResolver.PROXY;
+    /** 이 크기 이하는 presigned complete가 요청 안에서 재읽기 검증까지 끝낸다(폴링 없이 200). */
+    static final long SYNC_VERIFY_MAX_BYTES = 64L * 1024 * 1024;
     static final String PART_PATH = "/internal/wiki/import/uploads/%s/parts/%d";
     static final int TARGETS_PER_VIEW = 100;
     static final int MAX_TARGETS_PER_REQUEST = 1000;
@@ -72,6 +74,8 @@ public class ImportUploadService {
     private final RunningDigests digests;
     private final com.platform.wikibackend.importapi.ImportMetrics metrics;
     private final Executor verifier;
+    private final UploadModeResolver modes;
+    private final java.time.Duration presignTtl;
     private final TransactionTemplate tx;
     private final Clock clock;
     /** 이 노드에서 지금 검증 중인 세션 — 정리 작업이 같은 세션을 겹쳐 돌리지 않게(다른 노드와 겹쳐도 결과는 같다). */
@@ -82,7 +86,9 @@ public class ImportUploadService {
                                ImportSettings settings, RunningDigests digests,
                                com.platform.wikibackend.importapi.ImportMetrics metrics,
                                @org.springframework.beans.factory.annotation.Qualifier("importUploadVerifier")
-                               Executor verifier,
+                               Executor verifier, UploadModeResolver modes,
+                               @org.springframework.beans.factory.annotation.Value(
+                                       "${platform.wiki.import.upload.presign-ttl:PT15M}") java.time.Duration presignTtl,
                                PlatformTransactionManager transactions, Optional<Clock> clock) {
         this.sessions = sessions;
         this.parts = parts;
@@ -93,6 +99,8 @@ public class ImportUploadService {
         this.digests = digests;
         this.metrics = metrics;
         this.verifier = verifier;
+        this.modes = modes;
+        this.presignTtl = presignTtl;
         this.tx = new TransactionTemplate(transactions);
         this.tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.clock = clock.orElse(Clock.systemUTC());
@@ -120,6 +128,7 @@ public class ImportUploadService {
         String sha = sha256(req.sha256(), "sha256");
         long partSize = settings.choosePartSize(size, req.partSizeBytes());
         int partCount = (int) ((size + partSize - 1) / partSize);
+        String mode = chooseMode(req.uploadMode());
 
         if (importKey != null) {
             Optional<ImportUploadSession> live = sessions.findFirstByImportKeyAndStatusIn(importKey, LIVE);
@@ -140,14 +149,14 @@ public class ImportUploadService {
         if (unchanged.isPresent()) {
             WikiImportResponses.AttachmentRegistered a = unchanged.get();
             return new Begun(new WikiImportResponses.UploadSession(null, pageId, filename, size, sha, partSize,
-                    partCount, MODE_PROXY, ImportUploadSession.Status.COMPLETED.name(), List.of(), 0L, null,
+                    partCount, mode, ImportUploadSession.Status.COMPLETED.name(), List.of(), 0L, null,
                     List.of(), a, null), false);
         }
 
         MultipartTarget target = storage.beginMultipart(null);
         Instant now = clock.instant();
         ImportUploadSession session = ImportUploadSession.open(pageId, importKey, actorId, filename, size, sha,
-                partSize, partCount, target, now, now.plus(settings.getSessionTtl()));
+                partSize, partCount, target, mode, now, now.plus(settings.getSessionTtl()));
         try {
             tx.executeWithoutResult(status -> sessions.saveAndFlush(session));
         } catch (DataIntegrityViolationException race) {
@@ -167,6 +176,14 @@ public class ImportUploadService {
     }
 
     public WikiImportResponses.PartTargets targets(String id, List<Integer> numbers) {
+        return targets(id, numbers, null);
+    }
+
+    /**
+     * 지정한 파트의 대상. mode="proxy"면 presigned 세션이어도 위키 중계 대상을 준다 — 엔진이 presigned URL에 닿지
+     * 못할 때의 파트 단위 강등(같은 세션, 같은 저장소 multipart라 섞여도 완료된다).
+     */
+    public WikiImportResponses.PartTargets targets(String id, List<Integer> numbers, String mode) {
         ImportUploadSession s = require(id);
         if (numbers == null || numbers.isEmpty()) {
             throw new IllegalArgumentException("numbers는 하나 이상이어야 합니다");
@@ -175,9 +192,11 @@ public class ImportUploadService {
             throw new IllegalArgumentException("한 번에 " + MAX_TARGETS_PER_REQUEST + "개 파트까지 요청할 수 있습니다");
         }
         List<WikiImportResponses.PartTarget> targets = new ArrayList<>();
+        if (!s.isOpen()) throw new ConflictException("열린 업로드가 아닙니다(상태 " + s.getStatus() + "): " + id);
+        boolean forceProxy = mode != null && UploadModeResolver.PROXY.equalsIgnoreCase(mode.trim());
         for (Integer n : new TreeSet<>(numbers)) {
             requirePartNumber(s, n);
-            targets.add(target(s.getId(), n));
+            targets.add(forceProxy ? proxyTarget(s.getId(), n) : target(s, n));
         }
         return new WikiImportResponses.PartTargets(s.getId(), targets);
     }
@@ -264,6 +283,44 @@ public class ImportUploadService {
                     "끝난 업로드는 완료할 수 없습니다(상태 " + s.getStatus() + "): " + id);
             default -> { }
         }
+        if (s.isPresigned()) {
+            checkPresignedParts(s, req);
+        } else {
+            checkProxyParts(s, req);
+        }
+
+        boolean claimed = Boolean.TRUE.equals(tx.execute(status -> {
+            ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
+            if (!locked.isOpen()) return false;
+            locked.verifying(clock.instant());
+            return true;
+        }));
+        if (!claimed) {
+            return complete(id, null); // 다른 요청이 먼저 완료로 넘겼다 — 그 상태를 그대로 보여 준다
+        }
+
+        // presigned는 바이트가 위키를 지나지 않았거나(일부만 proxy로 왔을 수 있다) 같은 파트가 덮어쓰였을 수 있어 스트리밍
+        // 지문을 믿지 않는다 — 저장 객체를 다시 읽어 검증한다. 작으면 요청 안에서, 크면 비동기(202 → 폴링).
+        Optional<String> streamed = s.isPresigned() ? Optional.empty() : digests.finish(id, s.getPartCount());
+        if (s.isPresigned()) digests.forget(id);
+        if (streamed.isPresent() || s.getSizeBytes() <= SYNC_VERIFY_MAX_BYTES) {
+            finish(id, streamed.orElse(null));
+            ImportUploadSession after = require(id);
+            if (after.getStatus() == ImportUploadSession.Status.FAILED) {
+                throw new IntegrityMismatchException(after.getFailure());
+            }
+            if (after.getStatus() == ImportUploadSession.Status.COMPLETED) {
+                return new Completion(view(after), false);
+            }
+            return new Completion(view(after), true); // 저장소 일시 장애 — VERIFYING으로 남고 정리 작업이 민다
+        }
+        submitVerification(id);
+        return new Completion(view(require(id)), true);
+    }
+
+    /** proxy 세션: 위키가 기록한 파트가 1..N 전부 있어야 하고, 본문 parts가 오면 지문을 대조한다. */
+    private void checkProxyParts(ImportUploadSession s, WikiImportRequests.CompleteUpload req) {
+        String id = s.getId();
         List<ImportUploadPart> received = parts.findBySession(id);
         Map<Integer, ImportUploadPart> byNumber = new java.util.HashMap<>();
         received.forEach(p -> byNumber.put(p.partNumber(), p));
@@ -284,28 +341,44 @@ public class ImportUploadService {
                 }
             }
         }
+    }
 
-        boolean claimed = Boolean.TRUE.equals(tx.execute(status -> {
-            ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
-            if (!locked.isOpen()) return false;
-            locked.verifying(clock.instant());
-            return true;
-        }));
-        if (!claimed) {
-            return complete(id, null); // 다른 요청이 먼저 완료로 넘겼다 — 그 상태를 그대로 보여 준다
-        }
-
-        Optional<String> streamed = digests.finish(id, s.getPartCount());
-        if (streamed.isPresent()) {
-            finish(id, streamed.get()); // 지문이 이미 있다 — 다시 읽지 않고 즉시 끝난다
-            ImportUploadSession after = require(id);
-            if (after.getStatus() == ImportUploadSession.Status.FAILED) {
-                throw new IntegrityMismatchException(after.getFailure());
+    /**
+     * presigned 세션: 진행의 정본은 저장소 ListParts다(바이트가 위키를 지나지 않았다). 1..N이 전부 있고 각 파트 크기가
+     * 계약대로여야 한다. 본문 parts의 etag가 오면 저장소 ETag와 대조한다 — 엔진이 보낸 것과 저장소가 가진 것이 다르면
+     * 그 사이 다른 쓰기가 끼어든 것이다. 파트 sha256은 위키가 확인할 수 없으므로 전체 재읽기 검증이 대신한다.
+     */
+    private void checkPresignedParts(ImportUploadSession s, WikiImportRequests.CompleteUpload req) {
+        Map<Integer, com.platform.wikibackend.attachment.UploadedPart> byNumber = new java.util.HashMap<>();
+        storage.listParts(s.target()).forEach(p -> byNumber.put(p.partNumber(), p));
+        List<Integer> missing = new ArrayList<>();
+        for (int n = 1; n <= s.getPartCount(); n++) {
+            com.platform.wikibackend.attachment.UploadedPart p = byNumber.get(n);
+            if (p == null) {
+                missing.add(n);
+                if (missing.size() >= 20) break;
+            } else if (p.sizeBytes() != s.lengthOf(n)) {
+                throw new IntegrityMismatchException("파트 " + n + "의 저장된 크기(" + p.sizeBytes() + "바이트)가 "
+                        + s.lengthOf(n) + "바이트가 아닙니다 — 같은 번호로 다시 보내세요");
             }
-            return new Completion(view(after), false);
         }
-        submitVerification(id);
-        return new Completion(view(require(id)), true);
+        if (!missing.isEmpty()) {
+            throw new ConflictException("업로드되지 않은 파트가 있습니다: "
+                    + String.join(", ", missing.stream().map(String::valueOf).toList()));
+        }
+        if (req != null && req.parts() != null) {
+            for (WikiImportRequests.CompletedPartRef ref : req.parts()) {
+                com.platform.wikibackend.attachment.UploadedPart p =
+                        ref.partNumber() == null ? null : byNumber.get(ref.partNumber());
+                if (p == null || (ref.etag() != null && !unquote(ref.etag()).equals(unquote(p.etag())))) {
+                    throw new IntegrityMismatchException("파트 " + ref.partNumber() + "의 ETag가 저장소와 다릅니다");
+                }
+            }
+        }
+    }
+
+    private static String unquote(String etag) {
+        return etag == null ? "" : etag.replace("\"", "").trim();
     }
 
     /**
@@ -369,10 +442,13 @@ public class ImportUploadService {
      */
     private StoredObject completeStorage(ImportUploadSession s) {
         MultipartTarget target = s.target();
-        List<CompletedPart> completed = parts.findBySession(s.getId()).stream()
-                .map(p -> new CompletedPart(p.partNumber(), p.getEtag()))
-                .toList();
         try {
+            List<CompletedPart> completed = s.isPresigned()
+                    ? storage.listParts(target).stream()
+                            .filter(p -> p.partNumber() <= s.getPartCount())
+                            .map(p -> new CompletedPart(p.partNumber(), p.etag())).toList()
+                    : parts.findBySession(s.getId()).stream()
+                            .map(p -> new CompletedPart(p.partNumber(), p.getEtag())).toList();
             return storage.completeMultipart(target, completed);
         } catch (RuntimeException e) {
             StoredObject guess = new StoredObject(target.backend(), target.bucket(), target.key(), null);
@@ -513,7 +589,15 @@ public class ImportUploadService {
     private WikiImportResponses.UploadSession view(ImportUploadSession s) {
         List<Integer> receivedParts = new ArrayList<>();
         long receivedBytes = 0;
-        if (s.getStatus() == ImportUploadSession.Status.OPEN || s.getStatus() == ImportUploadSession.Status.VERIFYING) {
+        if (s.isOpen() && s.isPresigned()) {
+            // 바이트가 위키를 지나지 않았다 — 저장소가 정본이다(파트 단위 proxy 강등분도 같은 multipart에 있다).
+            for (com.platform.wikibackend.attachment.UploadedPart p : storage.listParts(s.target())) {
+                if (p.partNumber() > s.getPartCount() || p.sizeBytes() != s.lengthOf(p.partNumber())) continue;
+                receivedParts.add(p.partNumber());
+                receivedBytes += p.sizeBytes();
+            }
+        } else if (s.getStatus() == ImportUploadSession.Status.OPEN
+                || s.getStatus() == ImportUploadSession.Status.VERIFYING) {
             for (ImportUploadPart p : parts.findBySession(s.getId())) {
                 receivedParts.add(p.partNumber());
                 receivedBytes += p.getSizeBytes();
@@ -525,7 +609,7 @@ public class ImportUploadService {
         if (s.isOpen()) {
             Set<Integer> have = new java.util.HashSet<>(receivedParts);
             for (int n = 1; n <= s.getPartCount() && targets.size() < TARGETS_PER_VIEW; n++) {
-                if (!have.contains(n)) targets.add(target(s.getId(), n));
+                if (!have.contains(n)) targets.add(target(s, n));
             }
         }
         WikiImportResponses.AttachmentRegistered attachment = null;
@@ -536,13 +620,36 @@ public class ImportUploadService {
                     s.getOutcome(), s.getSizeBytes(), s.getSha256());
         }
         return new WikiImportResponses.UploadSession(s.getId(), s.getPageId(), s.getFilename(), s.getSizeBytes(),
-                s.getSha256(), s.getPartSize(), s.getPartCount(), MODE_PROXY, s.getStatus().name(), receivedParts,
+                s.getSha256(), s.getPartSize(), s.getPartCount(), s.getUploadMode(), s.getStatus().name(), receivedParts,
                 receivedBytes, s.getExpiresAt(), targets, attachment, s.getFailure());
     }
 
-    private static WikiImportResponses.PartTarget target(String id, int n) {
+    private WikiImportResponses.PartTarget target(ImportUploadSession s, int n) {
+        if (!s.isPresigned()) return proxyTarget(s.getId(), n);
+        com.platform.wikibackend.attachment.S3PartPresigner presigner = modes.presigner();
+        if (presigner == null) return proxyTarget(s.getId(), n); // 서명기가 사라졌다(설정 변경) — 중계로
+        com.platform.wikibackend.attachment.PresignedPart p = presigner.presign(s.target(), n, s.lengthOf(n), presignTtl);
+        return new WikiImportResponses.PartTarget(n, "PUT", p.url(), p.headers(), p.expiresAt());
+    }
+
+    private static WikiImportResponses.PartTarget proxyTarget(String id, int n) {
         return new WikiImportResponses.PartTarget(n, "PUT", String.format(PART_PATH, id, n),
                 Map.of("Content-Type", "application/octet-stream"), null);
+    }
+
+    /**
+     * 새 세션의 모드 — 엔진이 proxy를 요청하면 proxy, 아니면 위키 판정(UploadModeResolver). presigned를 요청해도 판정이
+     * proxy면 proxy다(응답의 mode가 실제 값).
+     */
+    private String chooseMode(String requested) {
+        if (requested != null && !requested.isBlank()) {
+            String r = requested.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!r.equals(UploadModeResolver.PROXY) && !r.equals(UploadModeResolver.PRESIGNED)) {
+                throw new IllegalArgumentException("uploadMode는 presigned 또는 proxy입니다: " + requested);
+            }
+            if (r.equals(UploadModeResolver.PROXY)) return UploadModeResolver.PROXY;
+        }
+        return modes.current().mode();
     }
 
     /** 첨부 파일명 — 비면 거부, 255자(attachment.filename)를 넘으면 자른다. 경로 구분자는 이름의 일부로 둔다(저장 키는 UUID). */

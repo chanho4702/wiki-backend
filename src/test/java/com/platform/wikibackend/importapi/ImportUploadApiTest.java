@@ -108,6 +108,7 @@ class ImportUploadApiTest {
         assertThat(session.path("partCount").asInt()).isEqualTo(3);
         assertThat(session.path("partSizeBytes").asLong()).isEqualTo(PART);
         assertThat(session.path("status").asText()).isEqualTo("OPEN");
+        assertThat(session.path("mode").asText()).isEqualTo("proxy"); // LOCAL 저장소는 늘 proxy
         assertThat(session.path("targets")).hasSize(3);
         assertThat(session.path("targets").get(0).path("url").asText())
                 .isEqualTo(BASE + "/uploads/" + id + "/parts/1");
@@ -169,20 +170,40 @@ class ImportUploadApiTest {
     }
 
     @Test
-    void 순서가_뒤섞이면_202_VERIFYING이고_저장_객체를_다시_읽어_검증한_뒤_COMPLETED가_된다() throws Exception {
+    void 순서가_뒤섞인_작은_파일은_complete가_저장_객체를_다시_읽어_즉시_검증한다() throws Exception {
         byte[] content = png(2 * PART + 99);
         String id = begin(content, null, 201).path("uploadId").asText();
         for (int n : new int[]{2, 3, 1}) {
             putPart(id, n, slice(content, n)).andExpect(status().isOk());
         }
 
-        JsonNode accepted = body(mvc.perform(internal(post(BASE + "/uploads/{id}/complete", id)))
-                .andExpect(status().isAccepted()));
-        assertThat(accepted.path("status").asText()).isIn("VERIFYING", "COMPLETED");
+        JsonNode done = body(mvc.perform(internal(post(BASE + "/uploads/{id}/complete", id)))
+                .andExpect(status().isOk())); // 64MiB 이하는 요청 안에서 재읽기 검증
 
-        JsonNode done = awaitTerminal(id);
         assertThat(done.path("status").asText()).isEqualTo("COMPLETED");
         assertThat(done.path("attachment").path("sha256").asText()).isEqualTo(sha256(content));
+    }
+
+    /** 64MiB를 넘고 순서가 뒤섞이면 202 VERIFYING → 비동기 재읽기 검증 → 폴링하면 COMPLETED. */
+    @Test
+    void 큰_파일이_순서_없이_오면_202_VERIFYING이고_비동기_검증_뒤_COMPLETED가_된다() throws Exception {
+        long part = 16L * MIB;
+        long size = 5 * part; // 80MiB
+        long seed = 77;
+        String id = uploads.begin(ACTOR, null, new com.platform.wikibackend.importapi.dto.WikiImportRequests.BeginUpload(
+                pageId, "unordered.bin", null, size, SyntheticBytes.sha256(seed, 0, size), part, null)).view().uploadId();
+        for (int n : new int[]{3, 1, 5, 2, 4}) {
+            long offset = (n - 1) * part;
+            uploads.uploadPart(id, n, part, SyntheticBytes.sha256(seed, offset, part),
+                    SyntheticBytes.slice(seed, offset, part));
+        }
+
+        var accepted = uploads.complete(id, null);
+
+        assertThat(accepted.async()).isTrue();
+        JsonNode done = awaitTerminal(id);
+        assertThat(done.path("status").asText()).isEqualTo("COMPLETED");
+        assertThat(done.path("attachment").path("sha256").asText()).isEqualTo(SyntheticBytes.sha256(seed, 0, size));
     }
 
     @Test
@@ -310,7 +331,7 @@ class ImportUploadApiTest {
         long size = 6 * part;
         long seed = 99;
         var begun = uploads.begin(ACTOR, null, new com.platform.wikibackend.importapi.dto.WikiImportRequests.BeginUpload(
-                pageId, "large.bin", null, size, SyntheticBytes.sha256(seed, 0, size), part));
+                pageId, "large.bin", null, size, SyntheticBytes.sha256(seed, 0, size), part, null));
         String id = begun.view().uploadId();
         for (int n = 1; n <= 6; n++) {
             long offset = (n - 1) * part;

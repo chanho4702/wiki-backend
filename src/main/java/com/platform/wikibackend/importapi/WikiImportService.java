@@ -71,6 +71,9 @@ public class WikiImportService {
     private final ImportOriginRepository origins;
     private final ImportSettings settings;
     private final ImportMetrics metrics;
+    private final com.platform.wikibackend.importapi.upload.UploadModeResolver uploadModes;
+    @org.springframework.beans.factory.annotation.Value("${platform.wiki.import.upload.presign-ttl:PT15M}")
+    private java.time.Duration presignTtl;
     private final com.platform.wikibackend.attachment.AttachmentStorageRouter storage;
     private final com.platform.wikibackend.attachment.LocalFileStorage localStorage;
     private final org.springframework.transaction.PlatformTransactionManager transactions;
@@ -295,7 +298,10 @@ public class WikiImportService {
         return new WikiImportResponses.AttachmentPage(items, more ? page.get(page.size() - 1).getId() : null);
     }
 
-    /** 이관 프리플라이트(WIKI-2 E-2.1) — 저장소 종류·한도. 좌표·자격증명은 싣지 않는다. */
+    /**
+     * 이관 프리플라이트(WIKI-2 E-2.1) — 저장소 종류·업로드 모드 판정·한도. 좌표·자격증명은 싣지 않는다.
+     * presignOrigin은 presigned URL의 origin(scheme://host:port)만 — 엔진이 SSRF 허용 목록에 넣는다.
+     */
     public WikiImportResponses.StorageInfo storageInfo() {
         com.platform.wikibackend.attachment.StorageBackend backend = storage.writeBackend();
         boolean s3 = backend == com.platform.wikibackend.attachment.StorageBackend.S3;
@@ -307,9 +313,13 @@ public class WikiImportService {
             long free = localStorage.usableBytes();
             usable = free < 0 ? null : free;
         }
+        com.platform.wikibackend.importapi.upload.UploadModeResolver.Decision decision = uploadModes.current();
+        boolean presigned = decision.available().contains(
+                com.platform.wikibackend.importapi.upload.UploadModeResolver.PRESIGNED);
         return new WikiImportResponses.StorageInfo(backend.name(), emulator, true,
-                List.of(com.platform.wikibackend.importapi.upload.ImportUploadService.MODE_PROXY),
-                com.platform.wikibackend.importapi.upload.ImportUploadService.MODE_PROXY,
+                decision.available(), decision.mode(), decision.reason(), decision.checkedAt(),
+                presigned && uploadModes.presigner() != null ? uploadModes.presigner().origin() : null,
+                presignTtl.toSeconds(),
                 settings.getMaxAttachmentBytes(), settings.getRawMaxBytes(), settings.getPartSizeBytes(),
                 ImportSettings.MIN_PART_SIZE, ImportSettings.MAX_PART_SIZE, ImportSettings.MAX_PARTS,
                 settings.getSessionTtl().toSeconds(), settings.getMaxConcurrent(), settings.getRevisionKeepCount(),

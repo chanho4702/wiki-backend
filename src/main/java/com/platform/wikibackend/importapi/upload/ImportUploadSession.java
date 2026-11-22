@@ -72,6 +72,10 @@ public class ImportUploadSession {
     @Column(name = "storage_upload_id", nullable = false, length = 1024, updatable = false)
     private String storageUploadId;
 
+    /** presigned | proxy(UploadModeResolver) — 세션을 열 때 정하고 바꾸지 않는다. */
+    @Column(name = "upload_mode", nullable = false, length = 16, updatable = false)
+    private String uploadMode;
+
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 16)
     private Status status;
@@ -96,7 +100,8 @@ public class ImportUploadSession {
 
     public static ImportUploadSession open(long pageId, String importKey, long actorId, String filename,
                                            long sizeBytes, String sha256, long partSize, int partCount,
-                                           MultipartTarget target, Instant now, Instant expiresAt) {
+                                           MultipartTarget target, String uploadMode, Instant now,
+                                           Instant expiresAt) {
         ImportUploadSession s = new ImportUploadSession();
         s.id = UUID.randomUUID().toString();
         s.pageId = pageId;
@@ -111,6 +116,7 @@ public class ImportUploadSession {
         s.storageBucket = target.bucket();
         s.storageKey = target.key();
         s.storageUploadId = target.uploadId();
+        s.uploadMode = uploadMode;
         s.status = Status.OPEN;
         s.createdAt = now;
         s.updatedAt = now;
@@ -129,6 +135,10 @@ public class ImportUploadSession {
 
     public long lengthOf(int partNumber) {
         return partNumber < partCount ? partSize : sizeBytes - offsetOf(partCount);
+    }
+
+    public boolean isPresigned() {
+        return "presigned".equals(uploadMode);
     }
 
     public boolean isOpen() {

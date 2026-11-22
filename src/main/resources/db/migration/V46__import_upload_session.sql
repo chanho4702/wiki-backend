@@ -19,6 +19,9 @@ CREATE TABLE import_upload_session (
     storage_bucket        VARCHAR(255),
     storage_key           VARCHAR(64)  NOT NULL,
     storage_upload_id     VARCHAR(1024) NOT NULL,             -- S3 uploadId는 길다(수백 자)
+    -- presigned: 엔진이 저장소 presigned URL로 직접 PUT(바이트가 위키를 지나지 않음, 진행의 정본은 저장소 ListParts)
+    -- proxy: 위키가 파트를 받아 중계(진행의 정본은 import_upload_part). presigned 세션도 파트 단위로 proxy 강등할 수 있다.
+    upload_mode           VARCHAR(16)  NOT NULL CHECK (upload_mode IN ('presigned', 'proxy')),
     status                VARCHAR(16)  NOT NULL
         CHECK (status IN ('OPEN', 'VERIFYING', 'COMPLETED', 'FAILED', 'ABORTED')),
     attachment_id         BIGINT,                             -- COMPLETED 결과(FK 없음: 첨부가 지워져도 세션 이력은 남는다)

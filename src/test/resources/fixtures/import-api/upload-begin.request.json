@@ -4,5 +4,6 @@
   "contentType": null,
   "sizeBytes": 12582912,
   "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-  "partSizeBytes": 5242880
+  "partSizeBytes": 5242880,
+  "uploadMode": null
 }

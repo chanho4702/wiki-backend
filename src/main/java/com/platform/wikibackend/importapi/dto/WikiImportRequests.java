@@ -122,9 +122,11 @@ public final class WikiImportRequests {
     /**
      * POST /uploads — 대형 첨부 업로드 세션 열기. sha256은 원본 전체의 지문(엔진이 원본 선언값 또는 읽으며
      * 계산한 값)이고, complete 때 위키가 실제 바이트와 대조한다. partSizeBytes는 제안값이다(위키가 확정).
+     * uploadMode(선택): "proxy"면 presigned가 가능해도 위키 중계로 연다(엔진이 저장소에 닿지 않을 때). "presigned"를
+     * 요청해도 위키 판정(storage-info)이 proxy면 proxy로 연다 — 응답의 mode가 실제 값이다. 비우면 위키 기본값.
      */
     public record BeginUpload(Long pageId, String filename, String contentType, Long sizeBytes, String sha256,
-                              Long partSizeBytes) {
+                              Long partSizeBytes, String uploadMode) {
     }
 
     /** POST /uploads/{id}/complete — parts는 선택. 오면 위키 기록과 대조한다. */

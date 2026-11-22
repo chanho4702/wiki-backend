@@ -32,6 +32,14 @@ public interface AttachmentStorage {
     /** 파트를 이어 붙여 객체를 확정한다. 파트는 번호 오름차순이어야 한다. */
     StoredObject completeMultipart(MultipartTarget target, List<CompletedPart> parts);
 
+    /**
+     * 저장소가 받아 둔 파트 목록(번호 오름차순). presigned 업로드는 바이트가 위키를 지나지 않으므로 이것이 진행의 정본이다.
+     * 로컬 저장소는 presigned를 쓰지 않아 지원하지 않는다.
+     */
+    default java.util.List<UploadedPart> listParts(MultipartTarget target) {
+        throw new UnsupportedOperationException(backend() + " 저장소는 파트 목록 조회를 지원하지 않습니다");
+    }
+
     /** 미완료 업로드를 버린다. 이미 없으면 조용히 끝난다(정리 작업이 여러 번 불러도 무해). */
     void abortMultipart(MultipartTarget target);
 }

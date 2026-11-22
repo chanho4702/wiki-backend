@@ -58,6 +58,10 @@ public class AttachmentStorageRouter {
         return require(target.backend()).completeMultipart(target, parts);
     }
 
+    public List<UploadedPart> listParts(MultipartTarget target) {
+        return require(target.backend()).listParts(target);
+    }
+
     public void abortMultipart(MultipartTarget target) {
         require(target.backend()).abortMultipart(target);
     }

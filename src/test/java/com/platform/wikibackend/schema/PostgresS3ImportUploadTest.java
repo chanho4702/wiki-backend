@@ -1,0 +1,230 @@
+package com.platform.wikibackend.schema;
+
+import com.platform.wikibackend.PostgresTestSupport;
+import com.platform.wikibackend.attachment.AttachmentStorageRouter;
+import com.platform.wikibackend.attachment.S3PartPresigner;
+import com.platform.wikibackend.common.IntegrityMismatchException;
+import com.platform.wikibackend.domain.Page;
+import com.platform.wikibackend.domain.Space;
+import com.platform.wikibackend.importapi.WikiImportService;
+import com.platform.wikibackend.importapi.dto.WikiImportRequests;
+import com.platform.wikibackend.importapi.dto.WikiImportResponses;
+import com.platform.wikibackend.importapi.upload.ImportUploadService;
+import com.platform.wikibackend.importapi.upload.UploadModeResolver;
+import com.platform.wikibackend.repository.PageRepository;
+import com.platform.wikibackend.repository.SpaceRepository;
+import com.platform.wikibackend.support.SyntheticBytes;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.utility.DockerImageName;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Clock;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * 운영 저장소(s3mock)에서 업로드 모드 판정과 두 모드의 실제 전송(WIKI-2 D-01) — 실 PG + 실 s3mock.
+ *
+ * - 자동 판정: 위키가 presign 왕복 프로브를 해서 되면 presigned, 안 되면 proxy로 강등하고 사유를 storage-info에 싣는다.
+ * - presigned: 엔진 역할(HTTP 클라이언트)이 저장소 URL로 직접 PUT — 위키는 파트를 받지 않는다(import_upload_part 0행).
+ * - 강등: 엔진 요청(uploadMode=proxy)·파트 단위(mode=proxy)·프로브 실패 세 경로 모두 같은 계약으로 끝까지 간다.
+ */
+class PostgresS3ImportUploadTest extends PostgresTestSupport {
+
+    private static final String BUCKET = "wiki-import-e2e";
+    private static final long ACTOR = 1L;
+    private static final long PART = 5L * 1024 * 1024;
+    private static final AtomicInteger SEQ = new AtomicInteger();
+
+    static final GenericContainer<?> S3MOCK = new GenericContainer<>(DockerImageName.parse("adobe/s3mock:5.1.0"))
+            .withExposedPorts(9090)
+            .withEnv("COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS", BUCKET);
+
+    static {
+        S3MOCK.start();
+    }
+
+    @DynamicPropertySource
+    static void s3(DynamicPropertyRegistry registry) {
+        registry.add("platform.wiki.storage.write-backend", () -> "s3");
+        registry.add("platform.wiki.storage.s3.enabled", () -> "true");
+        registry.add("platform.wiki.storage.s3.bucket", () -> BUCKET);
+        registry.add("platform.wiki.storage.s3.region", () -> "ap-northeast-2");
+        registry.add("platform.wiki.storage.s3.endpoint", PostgresS3ImportUploadTest::endpoint);
+        registry.add("platform.wiki.storage.s3.path-style-access", () -> "true");
+        registry.add("platform.wiki.storage.s3.access-key", () -> "test");
+        registry.add("platform.wiki.storage.s3.secret-key", () -> "test");
+        registry.add("platform.wiki.storage.s3.emulator", () -> "true");
+    }
+
+    static String endpoint() {
+        return "http://" + S3MOCK.getHost() + ":" + S3MOCK.getMappedPort(9090);
+    }
+
+    @Autowired SpaceRepository spaces;
+    @Autowired PageRepository pages;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired ImportUploadService uploads;
+    @Autowired WikiImportService imports;
+    @Autowired UploadModeResolver modes;
+    @Autowired AttachmentStorageRouter storage;
+    @Autowired ObjectProvider<Clock> clock;
+
+    final HttpClient http = HttpClient.newHttpClient();
+    long pageId;
+
+    @BeforeEach
+    void setUp() {
+        long spaceId = spaces.save(Space.of("s3i" + SEQ.incrementAndGet() + "-" + System.nanoTime(), "S3 이관",
+                null, ACTOR)).getId();
+        pageId = pages.save(Page.of(spaceId, null, "첨부", "", ACTOR)).getId();
+    }
+
+    @Test
+    void s3mock에서는_presign_왕복이_되어_presigned가_기본이고_storage_info가_판정과_사유를_알린다() {
+        modes.invalidate();
+        WikiImportResponses.StorageInfo info = imports.storageInfo();
+
+        assertThat(info.writeBackend()).isEqualTo("S3");
+        assertThat(info.emulator()).isTrue();
+        assertThat(info.defaultUploadMode()).isEqualTo("presigned");
+        assertThat(info.uploadModes()).containsExactly("presigned", "proxy");
+        assertThat(info.uploadModeReason()).contains("presign 왕복 성공");
+        assertThat(info.presignOrigin()).isEqualTo(endpoint());
+        assertThat(info.presignTtlSeconds()).isEqualTo(900);
+    }
+
+    @Test
+    void presigned_세션은_엔진이_저장소로_직접_올리고_위키는_파트를_받지_않은_채_검증해_완료한다() throws Exception {
+        long seed = 1000 + SEQ.get();
+        long size = 2 * PART + 55;
+        var view = uploads.begin(ACTOR, "s3-presigned-" + seed, begin(size, seed, null)).view();
+        assertThat(view.mode()).isEqualTo("presigned");
+        assertThat(view.targets()).hasSize(3);
+        assertThat(view.targets().get(0).url()).startsWith(endpoint() + "/" + BUCKET + "/");
+        assertThat(view.targets().get(0).expiresAt()).isNotNull();
+
+        putDirect(view.targets().get(0), seed, 1, size);
+        putDirect(view.targets().get(1), seed, 2, size);
+        // 재개 판정: presigned는 저장소 ListParts가 정본이다
+        var resumed = uploads.begin(ACTOR, "s3-presigned-" + seed, begin(size, seed, null)).view();
+        assertThat(resumed.uploadId()).isEqualTo(view.uploadId());
+        assertThat(resumed.receivedParts()).containsExactly(1, 2);
+        assertThat(resumed.targets()).extracting(WikiImportResponses.PartTarget::partNumber).containsExactly(3);
+        putDirect(resumed.targets().get(0), seed, 3, size);
+
+        var done = uploads.complete(view.uploadId(), null);
+
+        assertThat(done.async()).isFalse(); // 64MiB 이하 — 요청 안에서 재읽기 검증
+        assertThat(done.view().status()).isEqualTo("COMPLETED");
+        assertThat(done.view().attachment().sha256()).isEqualTo(SyntheticBytes.sha256(seed, 0, size));
+        assertThat(jdbc.queryForObject("select count(*) from import_upload_part where session_id = ?", Long.class,
+                view.uploadId())).as("바이트가 위키를 지나지 않았다").isZero();
+    }
+
+    @Test
+    void presigned_세션도_파트_단위로_proxy로_강등해_섞어_올릴_수_있다() throws Exception {
+        long seed = 2000 + SEQ.get();
+        long size = PART + 9;
+        var view = uploads.begin(ACTOR, null, begin(size, seed, null)).view();
+        putDirect(view.targets().get(0), seed, 1, size);
+
+        var proxy = uploads.targets(view.uploadId(), List.of(2), "proxy").targets().get(0);
+        assertThat(proxy.url()).isEqualTo("/internal/wiki/import/uploads/" + view.uploadId() + "/parts/2");
+        uploads.uploadPart(view.uploadId(), 2, size - PART, SyntheticBytes.sha256(seed, PART, size - PART),
+                SyntheticBytes.slice(seed, PART, size - PART));
+
+        var done = uploads.complete(view.uploadId(), null);
+        assertThat(done.view().status()).isEqualTo("COMPLETED");
+        assertThat(done.view().attachment().sha256()).isEqualTo(SyntheticBytes.sha256(seed, 0, size));
+    }
+
+    @Test
+    void 엔진이_proxy를_요청하면_s3에서도_위키_중계로_연다() {
+        long seed = 3000 + SEQ.get();
+        long size = PART + 1;
+        var view = uploads.begin(ACTOR, null, begin(size, seed, "proxy")).view();
+        assertThat(view.mode()).isEqualTo("proxy");
+        assertThat(view.targets().get(0).url()).startsWith("/internal/wiki/import/uploads/");
+        for (int n = 1; n <= 2; n++) {
+            long offset = (n - 1) * PART;
+            long length = Math.min(PART, size - offset);
+            uploads.uploadPart(view.uploadId(), n, length, SyntheticBytes.sha256(seed, offset, length),
+                    SyntheticBytes.slice(seed, offset, length));
+        }
+        assertThat(uploads.complete(view.uploadId(), null).view().status()).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void 엔진이_보낸_ETag가_저장소와_다르면_422이고_세션은_열린_채로_남는다() throws Exception {
+        long seed = 4000 + SEQ.get();
+        long size = PART + 3;
+        var view = uploads.begin(ACTOR, null, begin(size, seed, null)).view();
+        putDirect(view.targets().get(0), seed, 1, size);
+        putDirect(view.targets().get(1), seed, 2, size);
+
+        assertThatThrownBy(() -> uploads.complete(view.uploadId(), new WikiImportRequests.CompleteUpload(
+                List.of(new WikiImportRequests.CompletedPartRef(1, null, "\"deadbeef\"")))))
+                .isInstanceOf(IntegrityMismatchException.class);
+        assertThat(uploads.view(view.uploadId()).status()).isEqualTo("OPEN");
+    }
+
+    /**
+     * presign이 안 되는 저장소(서명 endpoint에 닿지 않음·호환 안 됨)면 자동으로 proxy — 사유가 남는다. 같은 저장소에서 proxy
+     * 업로드가 끝까지 되는 것은 위 "엔진이 proxy를 요청" 테스트가 보인다.
+     */
+    @Test
+    void presign_왕복이_실패하면_proxy로_강등하고_사유를_남긴다() {
+        URI dead = URI.create("http://127.0.0.1:1");
+        S3PartPresigner broken = new S3PartPresigner(S3Presigner.builder().endpointOverride(dead)
+                .region(Region.AP_NORTHEAST_2)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
+                .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
+                .build(), dead);
+        ObjectProvider<S3PartPresigner> provider = new org.springframework.beans.factory.support.StaticListableBeanFactory(
+                java.util.Map.of("broken", broken)).getBeanProvider(S3PartPresigner.class);
+        UploadModeResolver resolver = new UploadModeResolver(storage, provider, "auto", clock);
+
+        UploadModeResolver.Decision decision = resolver.current();
+
+        assertThat(decision.mode()).isEqualTo("proxy");
+        assertThat(decision.available()).containsExactly("proxy");
+        assertThat(decision.reason()).startsWith("presign 왕복 실패로 강등");
+        broken.close();
+    }
+
+    private WikiImportRequests.BeginUpload begin(long size, long seed, String mode) {
+        return new WikiImportRequests.BeginUpload(pageId, "e2e.bin", null, size, SyntheticBytes.sha256(seed, 0, size),
+                PART, mode);
+    }
+
+    /** 엔진 역할 — 위키가 준 불투명 대상(method·url·headers)대로 그대로 보낸다. */
+    private void putDirect(WikiImportResponses.PartTarget target, long seed, int n, long size) throws Exception {
+        long offset = (n - 1) * PART;
+        long length = Math.min(PART, size - offset);
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(target.url()))
+                .method(target.method(), HttpRequest.BodyPublishers.fromPublisher(
+                        HttpRequest.BodyPublishers.ofInputStream(() -> SyntheticBytes.slice(seed, offset, length)), length));
+        target.headers().forEach(request::header);
+        HttpResponse<String> response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as("presigned PUT: " + response.body()).isEqualTo(200);
+    }
+}

@@ -17,7 +17,10 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchUploadException;
+import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -177,6 +180,31 @@ public class S3AttachmentStorage implements AttachmentStorage, AttachmentObjectI
         } catch (RuntimeException e) {
             throw new ServiceUnavailableException("S3 멀티파트 업로드 확정 실패", e);
         }
+    }
+
+    /** ListParts를 끝까지 넘긴다(한 번에 최대 1000개). 끝난(완료·중단된) 업로드면 실패(503)한다 — 호출부가 판단한다. */
+    @Override
+    public List<UploadedPart> listParts(MultipartTarget target) {
+        List<UploadedPart> out = new java.util.ArrayList<>();
+        Integer marker = null;
+        try {
+            while (true) {
+                ListPartsRequest.Builder request = ListPartsRequest.builder()
+                        .bucket(requireBucket(target.bucket())).key(target.key()).uploadId(target.uploadId())
+                        .maxParts(1000);
+                if (marker != null) request.partNumberMarker(marker);
+                ListPartsResponse page = client.listParts(request.build());
+                for (Part p : page.parts()) {
+                    out.add(new UploadedPart(p.partNumber(), p.size() == null ? 0L : p.size(), p.eTag()));
+                }
+                if (!Boolean.TRUE.equals(page.isTruncated()) || page.nextPartNumberMarker() == null) break;
+                marker = page.nextPartNumberMarker();
+            }
+        } catch (RuntimeException e) {
+            throw new ServiceUnavailableException("S3 파트 목록 조회 실패", e);
+        }
+        out.sort(java.util.Comparator.comparingInt(UploadedPart::partNumber));
+        return out;
     }
 
     @Override

@@ -127,8 +127,9 @@ public class WikiImportController {
 
     @GetMapping("/uploads/{uploadId}/parts")
     public WikiImportResponses.PartTargets partTargets(@PathVariable String uploadId,
-                                                       @RequestParam(name = "numbers") List<Integer> numbers) {
-        return uploads.targets(uploadId, numbers);
+                                                       @RequestParam(name = "numbers") List<Integer> numbers,
+                                                       @RequestParam(name = "mode", required = false) String mode) {
+        return uploads.targets(uploadId, numbers, mode);
     }
 
     @PutMapping("/uploads/{uploadId}/parts/{partNumber}")

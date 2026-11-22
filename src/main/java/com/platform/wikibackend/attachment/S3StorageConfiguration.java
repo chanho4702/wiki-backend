@@ -39,6 +39,34 @@ public class S3StorageConfiguration {
         return builder.build();
     }
 
+    /**
+     * presigned 파트 URL 서명기(WIKI-2). 저장소 클라이언트와 같은 리전·자격증명·path-style이되 endpoint는 엔진이 닿는 주소.
+     * AWS 기본 endpoint(endpoint 미설정)면 SDK가 리전 endpoint로 서명한다.
+     */
+    @Bean(destroyMethod = "close")
+    S3PartPresigner s3PartPresigner(
+            @Value("${platform.wiki.storage.s3.region}") String region,
+            @Value("${platform.wiki.storage.s3.endpoint:}") String endpoint,
+            @Value("${platform.wiki.storage.s3.presign-endpoint:}") String presignEndpoint,
+            @Value("${platform.wiki.storage.s3.path-style-access:false}") boolean pathStyleAccess,
+            @Value("${platform.wiki.storage.s3.access-key:}") String accessKey,
+            @Value("${platform.wiki.storage.s3.secret-key:}") String secretKey) {
+        String signingEndpoint = presignEndpoint.isBlank() ? endpoint : presignEndpoint;
+        software.amazon.awssdk.services.s3.presigner.S3Presigner.Builder builder =
+                software.amazon.awssdk.services.s3.presigner.S3Presigner.builder()
+                        .region(Region.of(region))
+                        .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(pathStyleAccess).build());
+        URI uri = null;
+        if (!signingEndpoint.isBlank()) {
+            uri = URI.create(signingEndpoint);
+            builder.endpointOverride(uri);
+        }
+        if (!accessKey.isBlank() && !secretKey.isBlank()) {
+            builder.credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey)));
+        }
+        return new S3PartPresigner(builder.build(), uri);
+    }
+
     @Bean
     S3AttachmentStorage s3AttachmentStorage(
             S3Client wikiAttachmentS3Client,

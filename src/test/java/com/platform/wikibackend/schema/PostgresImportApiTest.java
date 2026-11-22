@@ -57,7 +57,7 @@ class PostgresImportApiTest extends PostgresTestSupport {
         long size = 2 * PART + 17;
         long seed = SEQ.get();
         var begun = uploads.begin(ACTOR, "pg-up-" + seed, new WikiImportRequests.BeginUpload(pageId, "pg.bin", null,
-                size, SyntheticBytes.sha256(seed, 0, size), PART));
+                size, SyntheticBytes.sha256(seed, 0, size), PART, null));
         String id = begun.view().uploadId();
         assertThat(importSpaces.stats(spaceId).openUploadSessions()).isEqualTo(1);
 
@@ -82,7 +82,7 @@ class PostgresImportApiTest extends PostgresTestSupport {
         String sha = SyntheticBytes.sha256(5, 0, size);
         String key = "pg-race-" + SEQ.incrementAndGet();
         Callable<String> open = () -> uploads.begin(ACTOR, key,
-                new WikiImportRequests.BeginUpload(pageId, "r.bin", null, size, sha, PART)).view().uploadId();
+                new WikiImportRequests.BeginUpload(pageId, "r.bin", null, size, sha, PART, null)).view().uploadId();
 
         List<String> ids = runTwice(open);
 
