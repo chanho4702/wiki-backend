@@ -225,6 +225,20 @@ alm-backend·org-service와 맞춘 플랫폼 공통 규칙이라 여기만 바�
 | GET | `/pages/{id}` | → `{pageId, spaceId, parentId, title, type, contentLength, version, sortOrder, importKey, labels[], attachments[{id,filename,checksum}], commentCount}` |
 | GET | `/spaces/{id}/pages?title=` | → `{pages:[{pageId, title, type}]}` (중복이면 여러 건) |
 | GET | `/spaces/{id}` | → `{spaceId, key, name}` |
+| PUT | `/pages/{id}/attachments/raw` | 본문 = 바이트(≤`WIKI_IMPORT_RAW_MAX_BYTES`), `X-Content-Sha256`·`X-Filename`(RFC 5987)·`X-Import-Key` → `{attachmentId, inlineUrl, downloadUrl, outcome, sizeBytes, sha256}` |
+| POST·GET·PUT·POST·DELETE | `/uploads`, `/uploads/{id}`, `/uploads/{id}/parts/{n}`(+`/parts?numbers=`), `/uploads/{id}/complete` | 대형 첨부 업로드 세션(proxy). 파트는 `X-Part-Sha256`, complete는 200 `COMPLETED` 또는 202 `VERIFYING`(폴링) |
+| POST | `/pages/{id}/revisions:batch` | `{revisions:[{position,…}]}` → `{pageId, results[{position, outcome}]}` — `POST /pages`의 `historySlots`가 예약한 자리 |
+| POST | `/pages/{id}/comments:batch` | `{comments:[{importKey, parentImportKey?, …}]}` → `{pageId, results[{importKey, commentId, outcome}]}` |
+| POST | `/pages:exists` | `{ids[], importKeys[]}`(각 ≤500) → `{existing[], byImportKey{}}` |
+| GET | `/pages/{id}/attachments?after=&limit=` | → `{attachments[{id,filename,checksum,sizeBytes,contentType}], nextAfter}` |
+| POST | `/spaces` | `{key, name, description?}` → `{spaceId, key, name, outcome, adminGranted}` (키 멱등) |
+| GET | `/spaces/{id}/stats` | → 문서·첨부(수·바이트)·댓글·리비전·열린 업로드 세션 수 |
+| POST | `/spaces/{id}/reindex` | → 202 — 색인 보류 잡의 마감 재색인 |
+| GET | `/storage-info` | → 저장소 종류·에뮬레이터 여부·이관 한도(좌표 없음) |
+
+WIKI-2(2TB+ 이관) 확장의 세부 계약(헤더·상태 코드·멱등 규칙)은 위키 '개발' 스페이스의 WIKI-2 계약 문서가 정본이다.
+요점: `X-Import-Key`(첨부·댓글 멱등, `import_origin`), `X-Import-Defer-Indexing: true`(그 요청의 문서·첨부 색인 이벤트 보류),
+벌크헤드(`WIKI_IMPORT_MAX_CONCURRENT` 초과 시 즉시 429 + `Retry-After`), 422 = 지문·길이 불일치(재전송 가능), 413 = 상한 초과.
 
 규칙 몇 가지가 계약의 일부다.
 
@@ -242,9 +256,10 @@ alm-backend·org-service와 맞춘 플랫폼 공통 규칙이라 여기만 바�
 - `bumpVersion=false`는 버전을 올리지 않고 현재 리비전 본문까지 함께 눌러 이력과 현재를
   일치시킨다(첨부 URL fixup). `true`는 `changeNote`를 단 새 리비전을 만든다(링크 정리).
 - 첨부 `outcome`은 같은 이름·같은 checksum이면 `UNCHANGED`(저장소에 쓰지 않는다), 같은
-  이름·다른 내용이면 `NEW_VERSION`(같은 id로 갈아끼움), 그 외 `CREATED`다. `checksum`을 보내면
-  서버가 실제 바이트와 대조해 다르면 400이다. multipart 상한은 일반 업로드와 같다
-  (`WIKI_MAX_ATTACHMENT_MB`).
+  이름·다른 내용이면 `NEW_VERSION`(같은 id로 갈아끼움), 그 외 `CREATED`다. `X-Import-Key`가 있으면
+  이름보다 그 키의 원장(`import_origin`)이 먼저다. multipart는 `checksum`을 보내면 서버가 실제 바이트와
+  대조해 다르면 400이다(raw·세션은 422). multipart 상한은 일반 업로드와 같다(`WIKI_MAX_ATTACHMENT_MB`) —
+  큰 첨부는 raw·업로드 세션을 쓴다.
 - 오류는 플랫폼 계약 `{"error": "메시지"}`, 상태 코드는 400/403/404 그대로다.
 
 요청·응답 예시는 `src/test/resources/fixtures/import-api/*.json`에 있고
@@ -446,6 +461,13 @@ Document IR 스키마·정규화기·DC 클라이언트·잡 워커·보고서·
 | `WIKI_EUREKA_ENABLED` | `true`(docker) | Compose 다중 노드 REST 로드밸런싱 등록 |
 | `DOCS_IMPORT_TOKEN` | 빈 값 | docs 프로필 임포터 토큰. 비면 쓰기 경로 전면 차단 |
 | `WIKI_INTERNAL_TOKEN` | 빈 값 | 내부 이관 API(`/internal/wiki/import`) 공유 비밀. 비면 그 경로 전면 차단 |
+| `WIKI_IMPORT_MAX_ATTACHMENT_BYTES` | `53687091200`(50GiB) | 이관 경로 전용 첨부 상한(`WIKI_MAX_ATTACHMENT_MB`와 무관) |
+| `WIKI_IMPORT_RAW_MAX_BYTES` / `WIKI_IMPORT_PART_SIZE_BYTES` | `16777216` / `16777216` | 이관 raw 단일 요청 상한 / 업로드 세션 기본 파트 크기 |
+| `WIKI_IMPORT_UPLOAD_SESSION_TTL` | `PT72H` | 미완료 업로드 세션 TTL(마지막 파트 기준) — 지나면 저장소 multipart Abort |
+| `WIKI_IMPORT_UPLOAD_JANITOR_ENABLED` / `_INTERVAL` / `WIKI_IMPORT_UPLOAD_STALE_VERIFYING` | `true` / `PT15M` / `PT30M` | 업로드 세션 정리 작업 |
+| `WIKI_IMPORT_UPLOAD_VERIFY_THREADS` | `2` | 업로드 재검증(저장 객체 재읽기) 풀 |
+| `WIKI_IMPORT_MAX_CONCURRENT` / `WIKI_IMPORT_RETRY_AFTER_SECONDS` | `16` / `2` | import 벌크헤드 — 초과 시 429 + Retry-After |
+| `WIKI_S3_EMULATOR` | 빈 값(추정) | s3mock 같은 에뮬레이터인가(`storage-info.emulator`). 비면 endpoint에 `s3mock`이 있는지로 추정 |
 
 ## 테스트와 배포
 
