@@ -234,6 +234,9 @@ alm-backend·org-service와 맞춘 플랫폼 공통 규칙이라 여기만 바�
 | POST | `/spaces` | `{key, name, description?}` → `{spaceId, key, name, outcome, adminGranted}` (키 멱등) |
 | GET | `/spaces/{id}/stats` | → 문서·첨부(수·바이트)·댓글·리비전·열린 업로드 세션 수 |
 | POST | `/spaces/{id}/reindex` | → 202 — 색인 보류 잡의 마감 재색인 |
+| POST | `/pages/{id}/trash` | `{expectedImportKey?, cascade?}` → `{pageId, outcome(TRASHED/ALREADY_TRASHED), trashedIds[], promotedIds[]}` — 이관 문서만, 휴지통(복구 가능) |
+| GET | `/spaces/{id}/imported-pages?after=&limit=` | → 살아 있는 이관 문서 키셋 `{pages[{pageId, importKey, parentId, title, type, version, updatedAt}], nextAfter}` |
+| GET | `/spaces/{id}/imported-attachments?after=&limit=` | → 원장 키가 있는 확정 첨부 키셋 `{attachments[{attachmentId, pageId, importKey, filename, sizeBytes, sha256}], nextAfter}` |
 | GET | `/storage-info` | → 저장소 종류·에뮬레이터 여부·이관 한도(좌표 없음) |
 
 WIKI-2(2TB+ 이관) 확장의 세부 계약(헤더·상태 코드·멱등 규칙)은 위키 '개발' 스페이스의 WIKI-2 계약 문서가 정본이다.
