@@ -15,9 +15,11 @@ public class ImportMetrics {
     private final Counter partBytes;
 
     public ImportMetrics(MeterRegistry meters) {
-        this.rawBytes = Counter.builder("wiki_import_bytes_total").tag("path", "raw")
+        // 이름에 _total·단위를 붙이지 않는다 — Prometheus 이름 규칙이 단위(bytes)와 카운터 접미사(_total)를 붙여
+        // wiki_import_bytes_total이 된다. "wiki_import_bytes_total"로 지으면 wiki_import_bytes_total_bytes_total이 됐다(ops 실측).
+        this.rawBytes = Counter.builder("wiki_import_bytes").tag("path", "raw")
                 .description("이관 import로 받은 첨부 바이트").baseUnit("bytes").register(meters);
-        this.partBytes = Counter.builder("wiki_import_bytes_total").tag("path", "part")
+        this.partBytes = Counter.builder("wiki_import_bytes").tag("path", "part")
                 .description("이관 import로 받은 첨부 바이트").baseUnit("bytes").register(meters);
     }
 

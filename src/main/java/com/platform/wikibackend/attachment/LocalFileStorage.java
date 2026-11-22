@@ -103,7 +103,7 @@ public class LocalFileStorage implements AttachmentStorage {
     public String uploadPart(MultipartTarget target, int partNumber, long offset, InputStream input, long length) {
         Path file = staging(target.uploadId());
         if (!Files.exists(file)) {
-            throw new IllegalStateException("업로드 스테이징 파일이 없습니다: " + target.uploadId());
+            throw new MultipartGoneException("업로드 스테이징 파일이 없습니다: " + target.uploadId(), null);
         }
         try (FileChannel out = FileChannel.open(file, StandardOpenOption.WRITE)) {
             ReadableByteChannel in = Channels.newChannel(input);
@@ -125,6 +125,8 @@ public class LocalFileStorage implements AttachmentStorage {
     public StoredObject completeMultipart(MultipartTarget target, List<CompletedPart> parts) {
         try {
             Files.move(staging(target.uploadId()), resolve(target.key()), StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.NoSuchFileException gone) {
+            throw new MultipartGoneException("업로드 스테이징 파일이 없습니다(정리됐거나 이미 확정됨)", gone);
         } catch (IOException e) {
             throw new UncheckedIOException("첨부 업로드 확정 실패", e);
         }

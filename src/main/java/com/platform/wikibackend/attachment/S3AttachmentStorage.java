@@ -157,6 +157,8 @@ public class S3AttachmentStorage implements AttachmentStorage, AttachmentObjectI
                     .contentLength(length)
                     .build(), RequestBody.fromInputStream(input, length));
             return response.eTag();
+        } catch (NoSuchUploadException gone) {
+            throw new MultipartGoneException("저장소에 미완료 업로드가 없습니다(정리됨)", gone);
         } catch (RuntimeException e) {
             throw new ServiceUnavailableException("S3 파트 업로드 실패", e);
         }
@@ -177,12 +179,14 @@ public class S3AttachmentStorage implements AttachmentStorage, AttachmentObjectI
                             .multipartUpload(CompletedMultipartUpload.builder().parts(completed).build())
                             .build());
             return new StoredObject(backend(), target.bucket(), target.key(), response.versionId());
+        } catch (NoSuchUploadException gone) {
+            throw new MultipartGoneException("저장소에 미완료 업로드가 없습니다(정리됐거나 이미 확정됨)", gone);
         } catch (RuntimeException e) {
             throw new ServiceUnavailableException("S3 멀티파트 업로드 확정 실패", e);
         }
     }
 
-    /** ListParts를 끝까지 넘긴다(한 번에 최대 1000개). 끝난(완료·중단된) 업로드면 실패(503)한다 — 호출부가 판단한다. */
+    /** ListParts를 끝까지 넘긴다(한 번에 최대 1000개). 끝난(완료·중단·저장소 정리) 업로드면 {@link MultipartGoneException}. */
     @Override
     public List<UploadedPart> listParts(MultipartTarget target) {
         List<UploadedPart> out = new java.util.ArrayList<>();
@@ -200,6 +204,8 @@ public class S3AttachmentStorage implements AttachmentStorage, AttachmentObjectI
                 if (!Boolean.TRUE.equals(page.isTruncated()) || page.nextPartNumberMarker() == null) break;
                 marker = page.nextPartNumberMarker();
             }
+        } catch (NoSuchUploadException gone) {
+            throw new MultipartGoneException("저장소에 미완료 업로드가 없습니다(정리됐거나 이미 확정됨)", gone);
         } catch (RuntimeException e) {
             throw new ServiceUnavailableException("S3 파트 목록 조회 실패", e);
         }

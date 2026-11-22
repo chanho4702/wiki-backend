@@ -230,7 +230,11 @@ public class ImportUploadService {
             InputStream digesting = new DigestInputStream(source, partDigest);
             if (whole != null) digesting = new DigestInputStream(digesting, whole);
             CountingInputStream in = new CountingInputStream(digesting);
-            etag = storage.uploadPart(s.target(), partNumber, s.offsetOf(partNumber), in, expected);
+            try {
+                etag = storage.uploadPart(s.target(), partNumber, s.offsetOf(partNumber), in, expected);
+            } catch (com.platform.wikibackend.attachment.MultipartGoneException e) {
+                throw gone(id, e);
+            }
             counted = in.count();
             if (counted == expected && body.read() != -1) counted++;
         } catch (IOException e) {
@@ -307,6 +311,7 @@ public class ImportUploadService {
             finish(id, streamed.orElse(null));
             ImportUploadSession after = require(id);
             if (after.getStatus() == ImportUploadSession.Status.FAILED) {
+                if (GONE_MESSAGE.equals(after.getFailure())) throw gone(id, null);
                 throw new IntegrityMismatchException(after.getFailure());
             }
             if (after.getStatus() == ImportUploadSession.Status.COMPLETED) {
@@ -350,7 +355,11 @@ public class ImportUploadService {
      */
     private void checkPresignedParts(ImportUploadSession s, WikiImportRequests.CompleteUpload req) {
         Map<Integer, com.platform.wikibackend.attachment.UploadedPart> byNumber = new java.util.HashMap<>();
-        storage.listParts(s.target()).forEach(p -> byNumber.put(p.partNumber(), p));
+        try {
+            storage.listParts(s.target()).forEach(p -> byNumber.put(p.partNumber(), p));
+        } catch (com.platform.wikibackend.attachment.MultipartGoneException e) {
+            throw gone(s.getId(), e);
+        }
         List<Integer> missing = new ArrayList<>();
         for (int n = 1; n <= s.getPartCount(); n++) {
             com.platform.wikibackend.attachment.UploadedPart p = byNumber.get(n);
@@ -393,6 +402,10 @@ public class ImportUploadService {
         StoredObject stored;
         try {
             stored = completeStorage(s);
+        } catch (com.platform.wikibackend.attachment.MultipartGoneException e) {
+            log.warn("이관 업로드가 저장소에서 사라졌습니다 — 세션 실패 처리: session={}", id, e);
+            markFailed(id, GONE_MESSAGE);
+            return;
         } catch (RuntimeException e) {
             log.error("이관 업로드 저장소 확정 실패(재시도 대상으로 남김): session={}", id, e);
             return; // VERIFYING 그대로 — 정리 작업이 다시 민다
@@ -558,6 +571,30 @@ public class ImportUploadService {
 
     // ── 내부 ──
 
+    /**
+     * 저장소가 미완료 업로드를 먼저 지웠을 때의 세션 실패 문구(MinIO stale_uploads_expiry·수명주기 규칙이 위키 TTL보다 짧은
+     * 경우). 엔진은 409 또는 status FAILED + 이 문구를 보고 같은 X-Import-Key로 새 세션을 연다(옛 세션은 이미 끝났다).
+     */
+    static final String GONE_MESSAGE = "저장소가 미완료 업로드를 먼저 정리했습니다(UPLOAD_GONE) — 새 세션으로 다시 보내세요";
+
+    private void markGone(String id) {
+        tx.executeWithoutResult(status -> sessions.findByIdForUpdate(id).ifPresent(locked -> {
+            if (locked.getStatus() == ImportUploadSession.Status.OPEN
+                    || locked.getStatus() == ImportUploadSession.Status.VERIFYING) {
+                locked.failed(GONE_MESSAGE, clock.instant());
+                parts.deleteBySession(id);
+            }
+        }));
+        digests.forget(id);
+    }
+
+    /** 세션을 실패로 닫고 409를 만든다 — 503(일시 장애)으로 내면 엔진이 죽은 세션에 영원히 재시도한다. */
+    private ConflictException gone(String id, RuntimeException cause) {
+        markGone(id);
+        if (cause != null) log.warn("이관 업로드가 저장소에서 사라졌습니다: session={}", id, cause);
+        return new ConflictException(GONE_MESSAGE);
+    }
+
     private void markFailed(String id, String failure) {
         tx.executeWithoutResult(status -> {
             ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
@@ -591,7 +628,14 @@ public class ImportUploadService {
         long receivedBytes = 0;
         if (s.isOpen() && s.isPresigned()) {
             // 바이트가 위키를 지나지 않았다 — 저장소가 정본이다(파트 단위 proxy 강등분도 같은 multipart에 있다).
-            for (com.platform.wikibackend.attachment.UploadedPart p : storage.listParts(s.target())) {
+            List<com.platform.wikibackend.attachment.UploadedPart> stored;
+            try {
+                stored = storage.listParts(s.target());
+            } catch (com.platform.wikibackend.attachment.MultipartGoneException e) {
+                markGone(s.getId());
+                return view(require(s.getId())); // FAILED로 보여 준다 — 엔진은 새 세션을 연다
+            }
+            for (com.platform.wikibackend.attachment.UploadedPart p : stored) {
                 if (p.partNumber() > s.getPartCount() || p.sizeBytes() != s.lengthOf(p.partNumber())) continue;
                 receivedParts.add(p.partNumber());
                 receivedBytes += p.sizeBytes();

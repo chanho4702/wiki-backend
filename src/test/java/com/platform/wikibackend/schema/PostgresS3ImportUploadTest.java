@@ -211,6 +211,56 @@ class PostgresS3ImportUploadTest extends PostgresTestSupport {
         broken.close();
     }
 
+    /**
+     * 저장소가 미완료 업로드를 먼저 지운 경우(MinIO stale_uploads_expiry 24h 기본 < 위키 TTL 72h — ops 실측): 503이 아니라
+     * 409 + 세션 FAILED(UPLOAD_GONE)로 닫고, 같은 키로 다시 열면 새 세션이 열린다. 503이면 엔진이 죽은 세션에 영원히 재시도한다.
+     */
+    @Test
+    void 저장소가_업로드를_먼저_지우면_proxy_파트는_409이고_세션은_FAILED_같은_키로_새_세션이_열린다() {
+        long seed = 5000 + SEQ.get();
+        long size = PART + 11;
+        String key = "s3-gone-" + seed;
+        var view = uploads.begin(ACTOR, key, begin(size, seed, "proxy")).view();
+        storage.abortMultipart(targetOf(view.uploadId())); // 저장소 쪽 정리
+
+        assertThatThrownBy(() -> uploads.uploadPart(view.uploadId(), 1, PART, SyntheticBytes.sha256(seed, 0, PART),
+                SyntheticBytes.slice(seed, 0, PART)))
+                .isInstanceOf(com.platform.common.error.ConflictException.class)
+                .hasMessageContaining("UPLOAD_GONE");
+        assertThat(uploads.view(view.uploadId()).status()).isEqualTo("FAILED");
+
+        var fresh = uploads.begin(ACTOR, key, begin(size, seed, "proxy"));
+        assertThat(fresh.created()).isTrue();
+        assertThat(fresh.view().uploadId()).isNotEqualTo(view.uploadId());
+    }
+
+    @Test
+    void presigned_세션의_업로드가_저장소에서_사라지면_조회는_FAILED_완료는_409() throws Exception {
+        long seed = 6000 + SEQ.get();
+        long size = PART + 13;
+        var view = uploads.begin(ACTOR, null, begin(size, seed, null)).view();
+        putDirect(view.targets().get(0), seed, 1, size);
+        storage.abortMultipart(targetOf(view.uploadId()));
+
+        assertThat(uploads.view(view.uploadId()).status()).isEqualTo("FAILED");
+        assertThat(uploads.view(view.uploadId()).failure()).contains("UPLOAD_GONE");
+
+        var other = uploads.begin(ACTOR, null, begin(size, seed + 1, null)).view();
+        putDirect(other.targets().get(0), seed + 1, 1, size);
+        putDirect(other.targets().get(1), seed + 1, 2, size);
+        storage.abortMultipart(targetOf(other.uploadId()));
+        assertThatThrownBy(() -> uploads.complete(other.uploadId(), null))
+                .isInstanceOf(com.platform.common.error.ConflictException.class)
+                .hasMessageContaining("UPLOAD_GONE");
+    }
+
+    private com.platform.wikibackend.attachment.MultipartTarget targetOf(String uploadId) {
+        return jdbc.queryForObject("select storage_bucket, storage_key, storage_upload_id from import_upload_session where id = ?",
+                (rs, i) -> new com.platform.wikibackend.attachment.MultipartTarget(
+                        com.platform.wikibackend.attachment.StorageBackend.S3, rs.getString(1), rs.getString(2),
+                        rs.getString(3)), uploadId);
+    }
+
     private WikiImportRequests.BeginUpload begin(long size, long seed, String mode) {
         return new WikiImportRequests.BeginUpload(pageId, "e2e.bin", null, size, SyntheticBytes.sha256(seed, 0, size),
                 PART, mode);

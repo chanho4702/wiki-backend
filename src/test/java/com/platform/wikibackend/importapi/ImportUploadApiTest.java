@@ -442,6 +442,20 @@ class ImportUploadApiTest {
                 .isInstanceOf(com.platform.common.error.NotFoundException.class);
     }
 
+    @Test
+    void 로컬_스테이징이_사라지면_파트는_409이고_세션은_FAILED다() throws Exception {
+        byte[] content = png(PART + 5);
+        String id = begin(content, null, 201).path("uploadId").asText();
+        String uploadId = jdbc.queryForObject("select storage_upload_id from import_upload_session where id = ?",
+                String.class, id);
+        Files.delete(Path.of(filesDir).resolve(".uploads").resolve(uploadId + ".part"));
+
+        putPart(id, 1, slice(content, 1)).andExpect(status().isConflict());
+
+        assertThat(uploads.view(id).status()).isEqualTo("FAILED");
+        assertThat(uploads.view(id).failure()).contains("UPLOAD_GONE");
+    }
+
     // ── 도우미 ──
 
     private JsonNode begin(byte[] content, String importKey, int expected) throws Exception {

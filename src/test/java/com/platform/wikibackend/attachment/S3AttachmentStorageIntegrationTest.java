@@ -148,7 +148,9 @@ class S3AttachmentStorageIntegrationTest {
 
             org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                     storage.completeMultipart(target, List.of(new CompletedPart(1, etag))))
-                    .isInstanceOf(com.platform.common.error.ServiceUnavailableException.class);
+                    .isInstanceOf(MultipartGoneException.class); // 일시 장애(503)가 아니라 "업로드 없음" — 세션을 새로 열어야 한다
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> storage.listParts(target))
+                    .isInstanceOf(MultipartGoneException.class);
         }
     }
 
