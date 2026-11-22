@@ -2,5 +2,7 @@
   "attachmentId": -1,
   "inlineUrl": "/api/wiki/attachments/1/inline",
   "downloadUrl": "/api/wiki/attachments/1",
-  "outcome": "CREATED"
+  "outcome": "CREATED",
+  "sizeBytes": 1024,
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
 }

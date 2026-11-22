@@ -54,5 +54,9 @@ platform:
       retention: P90D
     collaboration:
       ticket-ttl: PT1M
+    import:
+      upload:
+        janitor:
+          enabled: false      # 정리 시계 금지 — 테스트가 abortExpired()를 직접 부른다
   events:
     enabled: false   # 실 Redis 발행 비활성 — 테스트는 인메모리 페이크 빈

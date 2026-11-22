@@ -32,6 +32,9 @@ public final class WikiImportRequests {
      * 돌려준다(outcome=EXISTING) — 잡 재시도나 두 워커가 같은 항목을 집었을 때 원본 하나가
      * 문서 두 벌이 되는 것을 막는 최종 방어선이다. 형식은 엔진이 정하고 위키는 해석하지 않는다
      * (예: `confluence-dc:{instanceId}:{objectId}`).
+     *
+     * historySlots = k(WIKI-2)면 문서가 버전 k+1로 태어나고 리비전 1..k 자리를 비워 둔다 — 이력은
+     * POST /pages/{id}/revisions:batch로 나눠 채운다(한 요청에 이력 전부를 싣지 않게, S-06). revisions와 함께 쓰지 않는다.
      */
     public record CreatePage(Long spaceId,
                              Long parentId,
@@ -46,7 +49,8 @@ public final class WikiImportRequests {
                              String sourceUrl,
                              Integer sortOrder,
                              List<String> labels,
-                             List<Revision> revisions) {
+                             List<Revision> revisions,
+                             Integer historySlots) {
     }
 
     /**
@@ -111,5 +115,48 @@ public final class WikiImportRequests {
      * 엔진이 끝낸 상태로 온다 — 위키는 받은 목록을 그대로 건다.
      */
     public record ReplaceRestrictions(List<RestrictionPrincipal> view, List<RestrictionPrincipal> edit) {
+    }
+
+    // ── WIKI-2 W2: 업로드 세션 ──
+
+    /**
+     * POST /uploads — 대형 첨부 업로드 세션 열기. sha256은 원본 전체의 지문(엔진이 원본 선언값 또는 읽으며
+     * 계산한 값)이고, complete 때 위키가 실제 바이트와 대조한다. partSizeBytes는 제안값이다(위키가 확정).
+     */
+    public record BeginUpload(Long pageId, String filename, String contentType, Long sizeBytes, String sha256,
+                              Long partSizeBytes) {
+    }
+
+    /** POST /uploads/{id}/complete — parts는 선택. 오면 위키 기록과 대조한다. */
+    public record CompleteUpload(List<CompletedPartRef> parts) {
+    }
+
+    public record CompletedPartRef(Integer partNumber, String sha256, String etag) {
+    }
+
+    // ── WIKI-2 W3 ──
+
+    /** POST /pages/{id}/revisions:batch — position은 1..historySlots. */
+    public record RevisionBatch(List<HistoryRevision> revisions) {
+    }
+
+    public record HistoryRevision(Integer position, String title, String content, Long editorId,
+                                  String editorName, Instant savedAt, String changeNote) {
+    }
+
+    /** POST /pages/{id}/comments:batch — importKey 필수, 순서대로 처리한다. */
+    public record CommentBatch(List<BatchComment> comments) {
+    }
+
+    public record BatchComment(String importKey, Long parentCommentId, String parentImportKey, Long authorId,
+                               String authorName, String body, Instant createdAt) {
+    }
+
+    /** POST /pages:exists — 각 목록 ≤ 500. */
+    public record PagesExist(List<Long> ids, List<String> importKeys) {
+    }
+
+    /** POST /spaces — 키 멱등. */
+    public record CreateSpace(String key, String name, String description) {
     }
 }

@@ -1,0 +1,22 @@
+{
+  "comments": [
+    {
+      "importKey": "confluence-dc:wiki.example.com:c-1",
+      "parentCommentId": null,
+      "parentImportKey": null,
+      "authorId": null,
+      "authorName": "Jane Confluence",
+      "body": "원본 댓글",
+      "createdAt": "2020-05-06T07:08:09Z"
+    },
+    {
+      "importKey": "confluence-dc:wiki.example.com:c-2",
+      "parentCommentId": null,
+      "parentImportKey": "confluence-dc:wiki.example.com:c-1",
+      "authorId": null,
+      "authorName": "John Confluence",
+      "body": "답글",
+      "createdAt": "2020-05-07T07:08:09Z"
+    }
+  ]
+}

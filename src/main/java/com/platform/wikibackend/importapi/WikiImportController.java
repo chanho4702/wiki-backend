@@ -5,7 +5,11 @@ import com.platform.wikibackend.importapi.dto.WikiImportRequests;
 import com.platform.wikibackend.importapi.dto.WikiImportResponses;
 import io.swagger.v3.oas.annotations.Hidden;
 import lombok.RequiredArgsConstructor;
+import com.platform.wikibackend.importapi.upload.ImportUploadService;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -16,6 +20,9 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+
+import java.io.IOException;
+import java.util.List;
 
 /**
  * 이관 엔진(migration-service)이 부르는 내부 쓰기 API(W29 X1, 설계 §2).
@@ -34,6 +41,8 @@ import org.springframework.web.multipart.MultipartFile;
 public class WikiImportController {
 
     private final WikiImportService service;
+    private final ImportUploadService uploads;
+    private final ImportSpaceService spacesService;
 
     @PostMapping("/pages")
     public WikiImportResponses.PageWritten createPage(@RequestHeader(name = InternalApi.ACTOR_HEADER,
@@ -68,12 +77,13 @@ public class WikiImportController {
     }
 
     /**
-     * 첨부 한 건. multipart 상한은 일반 업로드와 같은 `spring.servlet.multipart` 설정을 쓴다 —
-     * 엔진이 원본에서 받아 그대로 올리므로 위키가 받을 수 있는 크기가 곧 이관 상한이다.
+     * 첨부 한 건(multipart, 구버전 엔진 호환). multipart 상한은 일반 업로드와 같은 `spring.servlet.multipart`
+     * 설정이다 — 큰 첨부는 raw(PUT …/attachments/raw)·업로드 세션(/uploads)을 쓴다(WIKI-2, 상한은 별도 설정).
      */
     @PostMapping("/pages/{pageId}/attachments")
     public WikiImportResponses.AttachmentRegistered registerAttachment(
             @RequestHeader(name = InternalApi.ACTOR_HEADER, required = false) String actor,
+            @RequestHeader(name = InternalApi.IMPORT_KEY_HEADER, required = false) String importKey,
             @PathVariable long pageId,
             @RequestParam("file") MultipartFile file,
             @RequestParam(name = "filename", required = false) String filename,
@@ -82,15 +92,118 @@ public class WikiImportController {
             @RequestParam(name = "sourceVersion", required = false) String sourceVersion) {
         // contentType·sourceVersion은 받되 쓰지 않는다. 형식은 우리가 바이트에서 다시 판정하고
         // (인라인 허용 여부가 거기 걸린다), 원본 버전은 엔진의 원장에만 뜻이 있다.
-        return service.registerAttachment(actorId(actor), pageId, file, filename, checksum);
+        return service.registerAttachment(actorId(actor), pageId, file, filename, checksum, importKey);
+    }
+
+    /** 소형 첨부 raw 업로드(WIKI-2 E-2.2) — 본문이 곧 바이트다(multipart 아님). */
+    @PutMapping("/pages/{pageId}/attachments/raw")
+    public WikiImportResponses.AttachmentRegistered registerRawAttachment(
+            @RequestHeader(name = InternalApi.ACTOR_HEADER, required = false) String actor,
+            @RequestHeader(name = InternalApi.IMPORT_KEY_HEADER, required = false) String importKey,
+            @RequestHeader(name = "X-Content-Sha256", required = false) String sha256,
+            @RequestHeader(name = "X-Filename", required = false) String filename,
+            @PathVariable long pageId,
+            HttpServletRequest request) throws IOException {
+        long actorId = actorId(actor);
+        return service.registerRaw(actorId, pageId, filename, sha256, importKey, request.getContentLengthLong(),
+                request.getInputStream());
+    }
+
+    // ── 대형 첨부 업로드 세션(WIKI-2 E-2.3) ──
+
+    @PostMapping("/uploads")
+    public ResponseEntity<WikiImportResponses.UploadSession> beginUpload(
+            @RequestHeader(name = InternalApi.ACTOR_HEADER, required = false) String actor,
+            @RequestHeader(name = InternalApi.IMPORT_KEY_HEADER, required = false) String importKey,
+            @RequestBody WikiImportRequests.BeginUpload req) {
+        ImportUploadService.Begun begun = uploads.begin(actorId(actor), WikiImportService.normalizeKey(importKey), req);
+        return ResponseEntity.status(begun.created() ? HttpStatus.CREATED : HttpStatus.OK).body(begun.view());
+    }
+
+    @GetMapping("/uploads/{uploadId}")
+    public WikiImportResponses.UploadSession upload(@PathVariable String uploadId) {
+        return uploads.view(uploadId);
+    }
+
+    @GetMapping("/uploads/{uploadId}/parts")
+    public WikiImportResponses.PartTargets partTargets(@PathVariable String uploadId,
+                                                       @RequestParam(name = "numbers") List<Integer> numbers) {
+        return uploads.targets(uploadId, numbers);
+    }
+
+    @PutMapping("/uploads/{uploadId}/parts/{partNumber}")
+    public WikiImportResponses.PartReceived uploadPart(
+            @RequestHeader(name = InternalApi.ACTOR_HEADER, required = false) String actor,
+            @RequestHeader(name = "X-Part-Sha256", required = false) String partSha,
+            @PathVariable String uploadId,
+            @PathVariable int partNumber,
+            HttpServletRequest request) throws IOException {
+        actorId(actor);
+        return uploads.uploadPart(uploadId, partNumber, request.getContentLengthLong(), partSha,
+                request.getInputStream());
+    }
+
+    @PostMapping("/uploads/{uploadId}/complete")
+    public ResponseEntity<WikiImportResponses.UploadSession> completeUpload(
+            @RequestHeader(name = InternalApi.ACTOR_HEADER, required = false) String actor,
+            @PathVariable String uploadId,
+            @RequestBody(required = false) WikiImportRequests.CompleteUpload req) {
+        actorId(actor);
+        ImportUploadService.Completion done = uploads.complete(uploadId, req);
+        return ResponseEntity.status(done.async() ? HttpStatus.ACCEPTED : HttpStatus.OK).body(done.view());
+    }
+
+    @DeleteMapping("/uploads/{uploadId}")
+    public ResponseEntity<Void> abortUpload(@RequestHeader(name = InternalApi.ACTOR_HEADER,
+                                                    required = false) String actor,
+                                            @PathVariable String uploadId) {
+        actorId(actor);
+        uploads.abort(uploadId);
+        return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping("/storage-info")
+    public WikiImportResponses.StorageInfo storageInfo() {
+        return service.storageInfo();
     }
 
     @PostMapping("/pages/{pageId}/comments")
     public WikiImportResponses.CommentWritten createComment(@RequestHeader(name = InternalApi.ACTOR_HEADER,
                                                                     required = false) String actor,
+                                                            @RequestHeader(name = InternalApi.IMPORT_KEY_HEADER,
+                                                                    required = false) String importKey,
                                                             @PathVariable long pageId,
                                                             @RequestBody WikiImportRequests.CreateComment req) {
-        return service.createComment(actorId(actor), pageId, req);
+        return service.createComment(actorId(actor), pageId, req, importKey);
+    }
+
+    @PostMapping("/pages/{pageId}/comments:batch")
+    public WikiImportResponses.CommentBatchWritten createComments(@RequestHeader(name = InternalApi.ACTOR_HEADER,
+                                                                          required = false) String actor,
+                                                                  @PathVariable long pageId,
+                                                                  @RequestBody WikiImportRequests.CommentBatch req) {
+        return service.createComments(actorId(actor), pageId, req);
+    }
+
+    @PostMapping("/pages/{pageId}/revisions:batch")
+    public WikiImportResponses.RevisionBatchWritten writeRevisions(@RequestHeader(name = InternalApi.ACTOR_HEADER,
+                                                                           required = false) String actor,
+                                                                   @PathVariable long pageId,
+                                                                   @RequestBody WikiImportRequests.RevisionBatch req) {
+        actorId(actor);
+        return service.writeRevisions(pageId, req);
+    }
+
+    @PostMapping("/pages:exists")
+    public WikiImportResponses.PagesExist pagesExist(@RequestBody WikiImportRequests.PagesExist req) {
+        return service.pagesExist(req);
+    }
+
+    @GetMapping("/pages/{pageId}/attachments")
+    public WikiImportResponses.AttachmentPage attachments(@PathVariable long pageId,
+                                                          @RequestParam(name = "after", required = false) Long after,
+                                                          @RequestParam(name = "limit", required = false) Integer limit) {
+        return service.attachmentPage(pageId, after, limit);
     }
 
     @GetMapping("/comments/{commentId}")
@@ -108,8 +221,29 @@ public class WikiImportController {
     }
 
     @GetMapping("/pages/{pageId}")
-    public WikiImportResponses.PageView page(@PathVariable long pageId) {
-        return service.page(pageId);
+    public WikiImportResponses.PageView page(@PathVariable long pageId,
+                                             @RequestParam(name = "includeAttachments", defaultValue = "true")
+                                             boolean includeAttachments) {
+        return service.page(pageId, includeAttachments);
+    }
+
+    @PostMapping("/spaces")
+    public WikiImportResponses.SpaceWritten createSpace(@RequestHeader(name = InternalApi.ACTOR_HEADER,
+                                                                required = false) String actor,
+                                                        @RequestBody WikiImportRequests.CreateSpace req) {
+        return spacesService.create(actorId(actor), req);
+    }
+
+    @GetMapping("/spaces/{spaceId}/stats")
+    public WikiImportResponses.SpaceStats spaceStats(@PathVariable long spaceId) {
+        return spacesService.stats(spaceId);
+    }
+
+    @PostMapping("/spaces/{spaceId}/reindex")
+    public ResponseEntity<WikiImportResponses.ReindexQueued> reindex(@RequestHeader(name = InternalApi.ACTOR_HEADER,
+                                                                             required = false) String actor,
+                                                                     @PathVariable long spaceId) {
+        return ResponseEntity.accepted().body(spacesService.reindex(actorId(actor), spaceId));
     }
 
     @GetMapping("/spaces/{spaceId}/pages")

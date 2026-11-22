@@ -1,0 +1,22 @@
+{
+  "revisions": [
+    {
+      "position": 1,
+      "title": "긴 이력 문서",
+      "content": "첫 판",
+      "editorId": null,
+      "editorName": "Jane Confluence",
+      "savedAt": "2019-03-04T05:06:07Z",
+      "changeNote": null
+    },
+    {
+      "position": 2,
+      "title": null,
+      "content": "두 번째 판",
+      "editorId": null,
+      "editorName": "John Confluence",
+      "savedAt": "2020-01-02T03:04:05Z",
+      "changeNote": "표 추가"
+    }
+  ]
+}

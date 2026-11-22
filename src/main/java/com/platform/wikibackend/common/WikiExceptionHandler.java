@@ -11,7 +11,7 @@ import java.util.Map;
 
 /**
  * 위키만의 예외. 404·403·409·503·400 같은 공통 계약은 common-starter의 PlatformApiExceptionHandler가
- * 같은 `{"error": …}` 모양으로 맡는다 — 여기는 그것으로 표현할 수 없는 둘만 남는다.
+ * 같은 `{"error": …}` 모양으로 맡는다 — 여기는 그것으로 표현할 수 없는 것만 남는다.
  */
 @RestControllerAdvice
 @Order(0)
@@ -37,6 +37,26 @@ public class WikiExceptionHandler {
             if (t.getCause() == t) break;
         }
         return Map.of("error", com.platform.common.web.ErrorMessages.BAD_REQUEST);
+    }
+
+    /** 이관 업로드의 지문·길이 불일치 — 재전송하면 나을 수 있는 실패라 400과 가른다(WIKI-2). */
+    @ExceptionHandler(IntegrityMismatchException.class)
+    @ResponseStatus(HttpStatus.UNPROCESSABLE_CONTENT)
+    public Map<String, String> integrityMismatch(IntegrityMismatchException e) {
+        return Map.of("error", e.getMessage());
+    }
+
+    @ExceptionHandler(TooManyRequestsException.class)
+    public org.springframework.http.ResponseEntity<Map<String, String>> tooMany(TooManyRequestsException e) {
+        return org.springframework.http.ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(org.springframework.http.HttpHeaders.RETRY_AFTER, String.valueOf(e.getRetryAfterSeconds()))
+                .body(Map.of("error", e.getMessage()));
+    }
+
+    @ExceptionHandler(PayloadTooLargeException.class)
+    @ResponseStatus(HttpStatus.CONTENT_TOO_LARGE)
+    public Map<String, String> payloadTooLarge(PayloadTooLargeException e) {
+        return Map.of("error", e.getMessage());
     }
 
     @ExceptionHandler(UnsafeInlineMediaTypeException.class)

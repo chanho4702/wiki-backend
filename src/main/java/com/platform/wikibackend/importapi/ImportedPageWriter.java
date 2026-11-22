@@ -69,6 +69,15 @@ public class ImportedPageWriter {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public ImportResult create(ImportedPage source) {
+        return create(source, 0);
+    }
+
+    /**
+     * historySlots = k면 리비전 1..k 자리를 비워 두고 버전 k+1로 만든다(WIKI-2) — 이력은
+     * {@link #writeHistorySlot}이 청크로 채운다. source.history()와 함께 쓰지 않는다(호출부가 막는다).
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public ImportResult create(ImportedPage source, int historySlots) {
         List<WikiImportResponses.Issue> issues = new ArrayList<>();
         String title = truncateTitle(source.title(), issues);
 
@@ -78,7 +87,8 @@ public class ImportedPageWriter {
         List<ImportedRevision> history = source.history();
         Page page = pages.save(Page.imported(source.spaceId(), source.parentId(), title,
                 source.markdown(), source.authorId(), source.createdAt(), source.updatedAt(),
-                source.type(), history.size() + 1));
+                source.type(), history.size() + historySlots + 1));
+        page.reserveImportHistory(historySlots);
         applyImportedAuthor(page, source);
         // 키는 생성 시 한 번만 붙는다 — 재이관(update)은 이미 붙은 키를 건드리지 않는다.
         page.markImportKey(source.importKey());
@@ -250,6 +260,35 @@ public class ImportedPageWriter {
                 revisions.overwriteCreatedAt(row.getId(), revision.savedAt());
             }
         }
+    }
+
+    /**
+     * 예약해 둔 이력 자리 하나를 채운다(revisions:batch, WIKI-2). 이미 채워져 있으면 쓰지 않는다 — 청크
+     * 재전송이 멱등이다. 문서 본문·버전·색인은 건드리지 않는다(지난 버전일 뿐이다).
+     *
+     * @return 새로 썼으면 true
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean writeHistorySlot(long pageId, int position, ImportedRevision revision) {
+        Page page = pages.findById(pageId).orElseThrow();
+        if (position < 1 || position > page.getImportHistorySlots()) {
+            throw new IllegalArgumentException("이력 자리 범위를 벗어났습니다: position=" + position
+                    + ", 예약된 자리=" + page.getImportHistorySlots());
+        }
+        if (revisions.findByPageIdAndVersion(pageId, position).isPresent()) {
+            return false;
+        }
+        String title = revision.title() == null || revision.title().isBlank()
+                ? page.getTitle()
+                : truncateTitle(revision.title(), new ArrayList<>());
+        PageRevision row = revisions.save(PageRevision.imported(pageId, position, title, revision.markdown(),
+                revision.editorId() == null ? page.getCreatedBy() : revision.editorId(),
+                revision.editorName(), revision.changeNote()));
+        revisions.flush();
+        if (revision.savedAt() != null) {
+            revisions.overwriteCreatedAt(row.getId(), revision.savedAt());
+        }
+        return true;
     }
 
     private void writeRevision(Page page, ImportedPage source, String changeNote) {

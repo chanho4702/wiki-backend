@@ -2,7 +2,6 @@ package com.platform.wikibackend.importapi;
 
 import com.platform.common.error.NotFoundException;
 import com.platform.wikibackend.attachment.AttachmentLifecycleStatus;
-import com.platform.wikibackend.attachment.AttachmentReferences;
 import com.platform.wikibackend.attachment.AttachmentService;
 import com.platform.wikibackend.audit.AuditService;
 import com.platform.wikibackend.comment.CommentService;
@@ -31,12 +30,9 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 
@@ -57,6 +53,10 @@ import java.util.Optional;
 @RequiredArgsConstructor
 public class WikiImportService {
 
+    static final int MAX_COMMENT_BATCH = 200;
+    static final int MAX_REVISION_BATCH = 100;
+    static final int MAX_EXISTS_BATCH = 500;
+
     private final ImportedPageWriter writer;
     private final AttachmentService attachments;
     private final AttachmentRepository attachmentRows;
@@ -67,6 +67,17 @@ public class WikiImportService {
     private final PageLabelRepository labels;
     private final SpaceRepository spaces;
     private final AuditService audit;
+    private final ImportAttachments importAttachments;
+    private final ImportOriginRepository origins;
+    private final ImportSettings settings;
+    private final ImportMetrics metrics;
+    private final com.platform.wikibackend.attachment.AttachmentStorageRouter storage;
+    private final com.platform.wikibackend.attachment.LocalFileStorage localStorage;
+    private final org.springframework.transaction.PlatformTransactionManager transactions;
+    @org.springframework.beans.factory.annotation.Value("${platform.wiki.storage.s3.endpoint:}")
+    private String s3Endpoint;
+    @org.springframework.beans.factory.annotation.Value("${platform.wiki.storage.s3.emulator:}")
+    private String s3Emulator;
 
     // ── 페이지 ──
 
@@ -92,6 +103,19 @@ public class WikiImportService {
         // 저장 전에 다듬는다 — 조회 키와 저장 키가 다르면 멱등이 성립하지 않는다.
         String importKey = normalizeKey(req.importKey());
 
+        int slots = req.historySlots() == null ? 0 : req.historySlots();
+        if (slots < 0) {
+            throw new IllegalArgumentException("historySlots는 0 이상이어야 합니다");
+        }
+        if (slots > 0 && req.revisions() != null && !req.revisions().isEmpty()) {
+            throw new IllegalArgumentException("historySlots와 revisions는 함께 보낼 수 없습니다");
+        }
+        if (slots > settings.getRevisionKeepCount()) {
+            // 보관 정책이 다음 주기에 바로 잘라 낸다(S-51) — 옮기고 지워지는 이력은 처음부터 받지 않는다.
+            throw new IllegalArgumentException("historySlots는 리비전 보관 개수(" + settings.getRevisionKeepCount()
+                    + ") 이하여야 합니다");
+        }
+
         Optional<WikiImportResponses.PageWritten> already = existingByKey(importKey);
         if (already.isPresent()) {
             return already.get();
@@ -105,7 +129,7 @@ public class WikiImportService {
 
         ImportedPageWriter.ImportResult result;
         try {
-            result = writer.create(source);
+            result = writer.create(source, slots);
         } catch (DataIntegrityViolationException conflict) {
             // 경합. 방금 누가 같은 키로 넣었다는 뜻이므로 그 문서가 정답이다.
             return existingByKey(importKey).orElseThrow(() -> conflict);
@@ -157,51 +181,303 @@ public class WikiImportService {
     // ── 첨부 ──
 
     /**
-     * 원본 첨부 한 건. 엔진이 원본에서 받아 그대로 올린다 — 위키 저장소 좌표를 엔진이 알 필요가
-     * 없어야 두 서비스가 저장소 구현으로 묶이지 않는다.
+     * 원본 첨부 한 건(multipart, 구버전 엔진 호환). 엔진이 원본에서 받아 그대로 올린다 — 위키 저장소 좌표를 엔진이
+     * 알 필요가 없어야 두 서비스가 저장소 구현으로 묶이지 않는다.
      *
-     * 같은 이름·같은 checksum이면 저장소에 쓰지도 않고 UNCHANGED로 끝낸다. 재이관은 대부분
-     * 여기로 떨어지므로, 스테이징부터 하고 registerStored가 버리게 두면 이관을 돌릴 때마다
-     * 저장소에 고아 객체가 쌓인다.
+     * 예전에는 file.getBytes()로 통째로 힙에 올렸다(S-04). 지금은 스트림으로 저장소에 흘린다. 상한은 여전히 multipart
+     * 설정(사용자 업로드와 같은 값)이라, 큰 첨부는 raw(PUT …/attachments/raw)·업로드 세션 경로를 쓴다.
+     * 같은 내용이 이미 있으면(checksum을 보냈을 때) 저장소에 쓰지도 않고 UNCHANGED로 끝낸다.
      */
     public WikiImportResponses.AttachmentRegistered registerAttachment(
-            long actorId, long pageId, MultipartFile file, String filename, String checksum) {
+            long actorId, long pageId, MultipartFile file, String filename, String checksum, String importKey) {
         requirePage(pageId);
-        String name = (filename == null || filename.isBlank())
-                ? (file.getOriginalFilename() == null ? "unnamed" : file.getOriginalFilename())
-                : filename;
-        byte[] content = read(file);
-        String actual = sha256(content);
-        if (checksum != null && !checksum.isBlank() && !checksum.equalsIgnoreCase(actual)) {
+        if (file == null || file.isEmpty()) {
+            throw new IllegalArgumentException("첨부 파일이 비어 있습니다");
+        }
+        String name = com.platform.wikibackend.importapi.upload.ImportUploadService.filename(
+                (filename == null || filename.isBlank())
+                        ? (file.getOriginalFilename() == null ? "unnamed" : file.getOriginalFilename())
+                        : filename);
+        String declared = checksum == null || checksum.isBlank() ? null
+                : com.platform.wikibackend.importapi.upload.ImportUploadService.sha256(checksum, "checksum");
+        String key = normalizeKey(importKey);
+        Optional<WikiImportResponses.AttachmentRegistered> unchanged =
+                importAttachments.findUnchanged(pageId, name, key, declared);
+        if (unchanged.isPresent()) {
+            return unchanged.get();
+        }
+        AttachmentService.StagedObject staged;
+        try (java.io.InputStream in = file.getInputStream()) {
+            staged = attachments.stageImported(in, file.getSize());
+        } catch (IOException e) {
+            throw new UncheckedIOException("이관 첨부 스트림 읽기 실패", e);
+        }
+        if (declared != null && !declared.equals(staged.checksum())) {
+            storage.deleteNow(staged.stored());
+            // 기존 계약은 400이었다 — multipart 호환 경로는 그대로 둔다(raw·세션은 422).
             throw new IllegalArgumentException("첨부 checksum이 실제 내용과 다릅니다: " + name);
         }
+        return importAttachments.register(actorId, pageId, name, staged.contentType(), staged.sizeBytes(),
+                staged.checksum(), staged.stored(), key);
+    }
 
-        Optional<Attachment> existing = attachmentRows.findByPageIdAndFilenameAndLifecycleStatus(
-                pageId, name, AttachmentLifecycleStatus.CONFIRMED);
-        if (existing.isPresent() && actual.equals(existing.get().getChecksumSha256())) {
-            return registered(existing.get().getId(), "UNCHANGED");
+    /**
+     * 소형 첨부 raw 업로드(WIKI-2 E-2.2) — multipart가 아니라 본문 그대로의 바이트. 위키는 앞 16바이트만 메모리에 올리고
+     * 나머지는 지문을 계산하며 저장소로 흘린다. 선언한 sha256·길이와 다르면 객체를 지우고 422(재전송 가능)를 준다.
+     */
+    public WikiImportResponses.AttachmentRegistered registerRaw(long actorId, long pageId, String rawFilename,
+                                                                String sha256, String importKey, long contentLength,
+                                                                java.io.InputStream body) {
+        requirePage(pageId);
+        if (contentLength < 0) {
+            throw new IllegalArgumentException("Content-Length가 필요합니다(chunked 전송은 받지 않습니다)");
         }
+        if (contentLength > settings.getRawMaxBytes() || contentLength > settings.getMaxAttachmentBytes()) {
+            throw new com.platform.wikibackend.common.PayloadTooLargeException("raw 업로드 상한("
+                    + settings.getRawMaxBytes() + "바이트)을 넘습니다 — 업로드 세션(POST /uploads)을 쓰세요");
+        }
+        String name = com.platform.wikibackend.importapi.upload.ImportUploadService.filename(decodeFilename(rawFilename));
+        String declared = com.platform.wikibackend.importapi.upload.ImportUploadService.sha256(sha256, "X-Content-Sha256");
+        String key = normalizeKey(importKey);
+        Optional<WikiImportResponses.AttachmentRegistered> unchanged =
+                importAttachments.findUnchanged(pageId, name, key, declared);
+        if (unchanged.isPresent()) {
+            return unchanged.get(); // 본문은 읽지 않는다 — 재이관의 대부분이 여기서 끝난다
+        }
+        AttachmentService.StagedObject staged = attachments.stageImported(body, contentLength);
+        metrics.raw(contentLength);
+        if (!declared.equals(staged.checksum())) {
+            storage.deleteNow(staged.stored());
+            throw new com.platform.wikibackend.common.IntegrityMismatchException(
+                    "첨부 sha256이 실제 내용과 다릅니다: " + name);
+        }
+        return importAttachments.register(actorId, pageId, name, staged.contentType(), staged.sizeBytes(),
+                staged.checksum(), staged.stored(), key);
+    }
 
-        AttachmentService.StagedObject staged = attachments.stageImported(content);
-        long id = attachments.registerStored(actorId, pageId, name, staged.contentType(),
-                staged.sizeBytes(), staged.checksum(), staged.stored());
-        return registered(id, existing.isPresent() ? "NEW_VERSION" : "CREATED");
+    /**
+     * X-Filename 해석 — RFC 5987 확장형(`UTF-8''%EC%9D%B4…`)이면 퍼센트 디코딩, 아니면 그대로. HTTP 헤더는
+     * 비ASCII를 안전하게 싣지 못하므로 엔진은 한글 파일명을 확장형으로 보낸다.
+     */
+    static String decodeFilename(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String value = raw.trim();
+        int marker = value.indexOf("''");
+        if (marker > 0 && value.substring(0, marker).equalsIgnoreCase("UTF-8")) {
+            String encoded = value.substring(marker + 2).replace("+", "%2B"); // attr-char의 +는 문자 그대로다
+            try {
+                return java.net.URLDecoder.decode(encoded, java.nio.charset.StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("X-Filename의 퍼센트 인코딩이 잘못됐습니다");
+            }
+        }
+        return value;
+    }
+
+    /** 첨부 키셋(WIKI-2 E-2.7) — 대용량 페이지 검증이 첨부 전량을 한 응답에 받지 않게. */
+    @Transactional(readOnly = true)
+    public WikiImportResponses.AttachmentPage attachmentPage(long pageId, Long after, Integer limit) {
+        requirePage(pageId);
+        int size = limit == null ? 200 : limit;
+        if (size < 1 || size > 1000) {
+            throw new IllegalArgumentException("limit은 1~1000이어야 합니다");
+        }
+        List<Attachment> rows = attachmentRows.findPageAfter(pageId, AttachmentLifecycleStatus.CONFIRMED,
+                after == null ? 0L : after, org.springframework.data.domain.PageRequest.of(0, size + 1));
+        boolean more = rows.size() > size;
+        List<Attachment> page = more ? rows.subList(0, size) : rows;
+        List<WikiImportResponses.AttachmentItem> items = page.stream()
+                .map(a -> new WikiImportResponses.AttachmentItem(a.getId(), a.getFilename(), a.getChecksumSha256(),
+                        a.getSizeBytes(), a.getContentType()))
+                .toList();
+        return new WikiImportResponses.AttachmentPage(items, more ? page.get(page.size() - 1).getId() : null);
+    }
+
+    /** 이관 프리플라이트(WIKI-2 E-2.1) — 저장소 종류·한도. 좌표·자격증명은 싣지 않는다. */
+    public WikiImportResponses.StorageInfo storageInfo() {
+        com.platform.wikibackend.attachment.StorageBackend backend = storage.writeBackend();
+        boolean s3 = backend == com.platform.wikibackend.attachment.StorageBackend.S3;
+        boolean emulator = s3 && (s3Emulator == null || s3Emulator.isBlank()
+                ? s3Endpoint != null && s3Endpoint.toLowerCase(java.util.Locale.ROOT).contains("s3mock")
+                : Boolean.parseBoolean(s3Emulator.trim()));
+        Long usable = null;
+        if (!s3) {
+            long free = localStorage.usableBytes();
+            usable = free < 0 ? null : free;
+        }
+        return new WikiImportResponses.StorageInfo(backend.name(), emulator, true,
+                List.of(com.platform.wikibackend.importapi.upload.ImportUploadService.MODE_PROXY),
+                com.platform.wikibackend.importapi.upload.ImportUploadService.MODE_PROXY,
+                settings.getMaxAttachmentBytes(), settings.getRawMaxBytes(), settings.getPartSizeBytes(),
+                ImportSettings.MIN_PART_SIZE, ImportSettings.MAX_PART_SIZE, ImportSettings.MAX_PARTS,
+                settings.getSessionTtl().toSeconds(), settings.getMaxConcurrent(), settings.getRevisionKeepCount(),
+                usable);
     }
 
     // ── 댓글 ──
 
+    /**
+     * 원본 댓글 한 건. importKey가 오면 멱등이다(S-43) — 같은 키로 이미 만든 댓글이 있으면 쓰지 않고 그 id를
+     * 돌려준다(EXISTING). 그 댓글을 사람이 지웠으면 되살리지 않는다(DELETED).
+     */
     public WikiImportResponses.CommentWritten createComment(long actorId, long pageId,
                                                             WikiImportRequests.CreateComment req) {
+        return createComment(actorId, pageId, req, null);
+    }
+
+    public WikiImportResponses.CommentWritten createComment(long actorId, long pageId,
+                                                            WikiImportRequests.CreateComment req, String importKey) {
         requirePage(pageId);
         if (req.parentCommentId() != null && !commentRows.existsById(req.parentCommentId())) {
             throw new NotFoundException("코멘트 없음: " + req.parentCommentId());
         }
-        boolean mapped = req.authorId() != null;
-        // 대조된 작성자는 우리 사용자로 보여야 한다 — 이름 스냅샷은 못 찾았을 때만 남긴다.
-        long commentId = comments.createImported(pageId, req.parentCommentId(),
-                mapped ? req.authorId() : actorId, mapped ? null : req.authorName(),
-                required(req.body(), "body"), req.createdAt());
-        return new WikiImportResponses.CommentWritten(commentId);
+        required(req.body(), "body");
+        return writeComment(actorId, pageId, req.parentCommentId(), req.authorId(), req.authorName(), req.body(),
+                req.createdAt(), normalizeKey(importKey));
+    }
+
+    /**
+     * 댓글 청크(WIKI-2 E-2.6) — 순서대로 처리하고, 부모는 같은 배치 앞쪽 또는 이전 요청에서 만든 댓글의 키로 찾는다.
+     * 항목마다 자기 트랜잭션이라 중간에 끊겨도 앞쪽은 남고, 재전송하면 그 앞쪽은 EXISTING으로 지나간다.
+     */
+    public WikiImportResponses.CommentBatchWritten createComments(long actorId, long pageId,
+                                                                  WikiImportRequests.CommentBatch req) {
+        requirePage(pageId);
+        List<WikiImportRequests.BatchComment> items = req == null || req.comments() == null ? List.of() : req.comments();
+        if (items.size() > MAX_COMMENT_BATCH) {
+            throw new IllegalArgumentException("댓글은 한 번에 " + MAX_COMMENT_BATCH + "건까지 보낼 수 있습니다");
+        }
+        for (WikiImportRequests.BatchComment item : items) {
+            if (normalizeKey(item.importKey()) == null) {
+                throw new IllegalArgumentException("댓글 배치의 importKey는 필수입니다");
+            }
+            required(item.body(), "body");
+        }
+        List<WikiImportResponses.CommentResult> results = new ArrayList<>();
+        for (WikiImportRequests.BatchComment item : items) {
+            String key = normalizeKey(item.importKey());
+            Long parentId = item.parentCommentId();
+            String parentKey = normalizeKey(item.parentImportKey());
+            if (parentKey != null) {
+                parentId = origins.findByKindAndImportKey(ImportOrigin.Kind.COMMENT, parentKey)
+                        .map(ImportOrigin::getTargetId).filter(commentRows::existsById).orElse(null);
+            } else if (parentId != null && !commentRows.existsById(parentId)) {
+                parentId = null;
+                parentKey = "";
+            }
+            if (parentKey != null && parentId == null) {
+                results.add(new WikiImportResponses.CommentResult(key, null,
+                        WikiImportResponses.CommentWritten.PARENT_NOT_FOUND));
+                continue;
+            }
+            WikiImportResponses.CommentWritten written = writeComment(actorId, pageId, parentId, item.authorId(),
+                    item.authorName(), item.body(), item.createdAt(), key);
+            results.add(new WikiImportResponses.CommentResult(key, written.commentId(), written.outcome()));
+        }
+        return new WikiImportResponses.CommentBatchWritten(pageId, results);
+    }
+
+    private WikiImportResponses.CommentWritten writeComment(long actorId, long pageId, Long parentId, Long authorId,
+                                                            String authorName, String body, java.time.Instant createdAt,
+                                                            String importKey) {
+        if (importKey != null) {
+            Optional<WikiImportResponses.CommentWritten> already = existingComment(importKey);
+            if (already.isPresent()) {
+                return already.get();
+            }
+        }
+        boolean mapped = authorId != null;
+        try {
+            return requiresNew().execute(status -> {
+                // 대조된 작성자는 우리 사용자로 보여야 한다 — 이름 스냅샷은 못 찾았을 때만 남긴다.
+                long commentId = comments.createImported(pageId, parentId, mapped ? authorId : actorId,
+                        mapped ? null : authorName, body, createdAt);
+                if (importKey != null) {
+                    origins.saveAndFlush(ImportOrigin.of(ImportOrigin.Kind.COMMENT, importKey, commentId));
+                }
+                return new WikiImportResponses.CommentWritten(commentId, WikiImportResponses.CommentWritten.CREATED);
+            });
+        } catch (DataIntegrityViolationException race) {
+            // 같은 키로 방금 다른 요청이 넣었다 — 우리 댓글은 같은 트랜잭션이라 함께 롤백됐다.
+            if (importKey == null) throw race;
+            return existingComment(importKey).orElseThrow(() -> race);
+        }
+    }
+
+    private Optional<WikiImportResponses.CommentWritten> existingComment(String importKey) {
+        return origins.findByKindAndImportKey(ImportOrigin.Kind.COMMENT, importKey)
+                .map(o -> new WikiImportResponses.CommentWritten(o.getTargetId(),
+                        commentRows.existsById(o.getTargetId())
+                                ? WikiImportResponses.CommentWritten.EXISTING
+                                : WikiImportResponses.CommentWritten.DELETED));
+    }
+
+    // ── 이력 청크 ──
+
+    /**
+     * 예약해 둔 이력 자리(createPage의 historySlots)를 채운다(WIKI-2 E-2.5, S-06). 같은 자리가 이미 차 있으면
+     * 쓰지 않는다(EXISTING) — 청크 재전송이 멱등이다. 항목마다 자기 트랜잭션이다.
+     */
+    public WikiImportResponses.RevisionBatchWritten writeRevisions(long pageId, WikiImportRequests.RevisionBatch req) {
+        Page page = requirePage(pageId);
+        List<WikiImportRequests.HistoryRevision> items =
+                req == null || req.revisions() == null ? List.of() : req.revisions();
+        if (items.size() > MAX_REVISION_BATCH) {
+            throw new IllegalArgumentException("이력은 한 번에 " + MAX_REVISION_BATCH + "건까지 보낼 수 있습니다");
+        }
+        for (WikiImportRequests.HistoryRevision item : items) {
+            Integer position = item.position();
+            if (position == null || position < 1 || position > page.getImportHistorySlots()) {
+                throw new IllegalArgumentException("position은 1~" + page.getImportHistorySlots()
+                        + "이어야 합니다: " + position);
+            }
+        }
+        List<WikiImportResponses.RevisionResult> results = new ArrayList<>();
+        for (WikiImportRequests.HistoryRevision item : items) {
+            boolean created;
+            try {
+                created = writer.writeHistorySlot(pageId, item.position(),
+                        new ImportedRevision(item.title(), text(item.content()), item.editorId(), item.editorName(),
+                                item.changeNote(), item.savedAt()));
+            } catch (DataIntegrityViolationException race) {
+                created = false; // 같은 자리를 다른 요청이 방금 채웠다(page_id, version 유니크)
+            }
+            results.add(new WikiImportResponses.RevisionResult(item.position(), created
+                    ? WikiImportResponses.RevisionResult.CREATED
+                    : WikiImportResponses.RevisionResult.EXISTING));
+        }
+        return new WikiImportResponses.RevisionBatchWritten(pageId, results);
+    }
+
+    // ── 배치 존재 확인 ──
+
+    /** 존재 확인을 한 번에(S-47) — 페이지당 GET 여러 번이 300만 페이지에서 1,500만 요청이 되던 것을 줄인다. */
+    @Transactional(readOnly = true)
+    public WikiImportResponses.PagesExist pagesExist(WikiImportRequests.PagesExist req) {
+        List<Long> ids = req == null || req.ids() == null ? List.of() : req.ids();
+        List<String> keys = req == null || req.importKeys() == null ? List.of()
+                : req.importKeys().stream().map(WikiImportService::normalizeKey)
+                        .filter(java.util.Objects::nonNull).distinct().toList();
+        if (ids.size() > MAX_EXISTS_BATCH || keys.size() > MAX_EXISTS_BATCH) {
+            throw new IllegalArgumentException("한 번에 " + MAX_EXISTS_BATCH + "개까지 확인할 수 있습니다");
+        }
+        List<Long> existing = ids.isEmpty() ? List.of()
+                : pages.findExistingIds(ids.stream().filter(java.util.Objects::nonNull).distinct().toList())
+                        .stream().sorted().toList();
+        java.util.Map<String, Long> byKey = new java.util.TreeMap<>();
+        if (!keys.isEmpty()) {
+            pages.findIdsByImportKeyIn(keys).forEach(row -> byKey.put(row.getImportKey(), row.getId()));
+        }
+        return new WikiImportResponses.PagesExist(existing, byKey);
+    }
+
+    private org.springframework.transaction.support.TransactionTemplate requiresNew() {
+        org.springframework.transaction.support.TransactionTemplate template =
+                new org.springframework.transaction.support.TransactionTemplate(transactions);
+        template.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return template;
     }
 
     @Transactional(readOnly = true)
@@ -224,8 +500,18 @@ public class WikiImportService {
 
     @Transactional(readOnly = true)
     public WikiImportResponses.PageView page(long pageId) {
+        return page(pageId, true);
+    }
+
+    /**
+     * includeAttachments=false면 첨부 목록을 싣지 않는다(WIKI-2) — 첨부 1만 개 페이지는 응답이 수 MB가 된다(S-47).
+     * 기본값은 호환을 위해 true다(엔진이 키셋 API로 옮긴 뒤 false로 바꾼다).
+     */
+    @Transactional(readOnly = true)
+    public WikiImportResponses.PageView page(long pageId, boolean includeAttachments) {
         Page page = requirePage(pageId);
-        List<WikiImportResponses.AttachmentView> files = attachmentRows.findByPageId(pageId).stream()
+        List<WikiImportResponses.AttachmentView> files = !includeAttachments ? List.of()
+                : attachmentRows.findByPageId(pageId).stream()
                 .filter(a -> a.getLifecycleStatus() == AttachmentLifecycleStatus.CONFIRMED)
                 .map(a -> new WikiImportResponses.AttachmentView(a.getId(), a.getFilename(),
                         a.getChecksumSha256()))
@@ -236,7 +522,8 @@ public class WikiImportService {
         return new WikiImportResponses.PageView(page.getId(), page.getSpaceId(), page.getParentId(),
                 page.getTitle(), page.getType(), page.getContent().length(), page.getVersion(),
                 page.getSortOrder(), page.getImportKey(), names, files,
-                commentRows.countByPageId(pageId));
+                commentRows.countByPageId(pageId),
+                attachmentRows.countByPageIdAndLifecycleStatus(pageId, AttachmentLifecycleStatus.CONFIRMED));
     }
 
     @Transactional(readOnly = true)
@@ -277,11 +564,6 @@ public class WikiImportService {
                 .toList();
     }
 
-    private static WikiImportResponses.AttachmentRegistered registered(long id, String outcome) {
-        return new WikiImportResponses.AttachmentRegistered(id,
-                AttachmentReferences.inlineUrl(id), AttachmentReferences.downloadUrl(id), outcome);
-    }
-
     private static List<RestrictionPrincipal> principals(List<RestrictionPrincipal> raw) {
         if (raw == null) {
             return List.of();
@@ -292,7 +574,7 @@ public class WikiImportService {
     }
 
     /** 키는 엔진이 정하는 불투명한 문자열이다 — 다듬기만 하고 형식은 보지 않는다. */
-    private static String normalizeKey(String raw) {
+    static String normalizeKey(String raw) {
         if (raw == null) {
             return null;
         }
@@ -330,24 +612,5 @@ public class WikiImportService {
             throw new IllegalArgumentException(field + "은(는) 필수입니다");
         }
         return value;
-    }
-
-    private static byte[] read(MultipartFile file) {
-        if (file == null || file.isEmpty()) {
-            throw new IllegalArgumentException("첨부 파일이 비어 있습니다");
-        }
-        try {
-            return file.getBytes();
-        } catch (IOException e) {
-            throw new UncheckedIOException("이관 첨부 스트림 읽기 실패", e);
-        }
-    }
-
-    private static String sha256(byte[] content) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256을 사용할 수 없습니다", e);
-        }
     }
 }

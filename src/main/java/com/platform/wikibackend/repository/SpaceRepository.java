@@ -12,6 +12,8 @@ import java.util.Optional;
 public interface SpaceRepository extends JpaRepository<Space, Long> {
     boolean existsByKey(String key);
 
+    java.util.Optional<com.platform.wikibackend.domain.Space> findByKey(String key);
+
     java.util.Optional<Space> findByOwnerId(Long ownerId);
 
     /**

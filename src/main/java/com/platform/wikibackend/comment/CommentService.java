@@ -191,7 +191,8 @@ public class CommentService {
      *
      * @return 만들어진 댓글 id
      */
-    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    // REQUIRED(클래스 기본): import API가 댓글과 멱등 원장(import_origin)을 한 트랜잭션에 묶는다(WIKI-2) —
+    // 여기서 따로 커밋하면 원장 경합으로 롤백돼도 댓글만 남아 같은 원본 댓글이 두 벌이 된다.
     public long createImported(long pageId, Long parentId, long authorId, String authorName,
                                String body, Instant createdAt) {
         PageComment saved = comments.saveAndFlush(PageComment.imported(pageId, parentId, authorId,

@@ -1,0 +1,14 @@
+{
+  "uploadId": "00000000-0000-0000-0000-000000000000",
+  "targets": [
+    {
+      "partNumber": 2,
+      "method": "PUT",
+      "url": "/internal/wiki/import/uploads/00000000-0000-0000-0000-000000000000/parts/2",
+      "headers": {
+        "Content-Type": "application/octet-stream"
+      },
+      "expiresAt": null
+    }
+  ]
+}

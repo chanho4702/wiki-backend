@@ -150,33 +150,44 @@ public class AttachmentService {
     }
 
     /**
-     * 이관용 스테이징(W29 M2) — 바이트를 저장소에 넣고 좌표만 돌려준다. 아직 어떤 페이지에도 붙지 않는다.
+     * 이관용 스테이징 — 바이트를 저장소에 **스트림으로** 넣고 좌표·지문만 돌려준다. 아직 어떤 페이지에도 붙지 않는다.
      *
-     * MEDIA_COPY 단계는 RESOLVE보다 먼저 돌아 대상 페이지가 아직 없다. 그래서 파일을 먼저 받아 두고
-     * 페이지가 생긴 뒤 {@link #registerStored}가 그 객체를 **그대로 가리킨다** — 두 번 올리지 않는다.
+     * 예전에는 byte[]를 받았다(S-04) — 위키 힙(약 384MB)보다 큰 첨부 하나로 위키 전체가 죽었다. 지금은 앞 16바이트만
+     * 메모리에 올려 형식을 판정하고, 나머지는 지문을 계산하며 그대로 저장소로 흘린다. 받은 바이트 수가 선언과 다르면
+     * 객체를 지우고 {@link com.platform.wikibackend.common.IntegrityMismatchException}(422)을 던진다.
      *
      * 트랜잭션을 열지 않는다. 저장소 쓰기는 롤백되지 않는 외부 작업이고, 여기서 커넥션을 잡고 있으면
-     * 100MB 파일 하나가 커넥션 풀을 그만큼 붙든다. 실패한 스테이징 객체는 고아로 남지만, 그것이
-     * 재시도마다 원본을 다시 긁는 것보다 싸다.
+     * 큰 파일 하나가 전송 시간 내내 커넥션을 붙든다.
      */
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
-    public StagedObject stageImported(byte[] content) {
+    public StagedObject stageImported(InputStream source, long declaredLength) {
         try {
-            String contentType;
-            try (InputStream probe = new java.io.ByteArrayInputStream(content)) {
-                contentType = AttachmentMediaTypes.detect(probe);
-            }
+            byte[] header = source.readNBytes(16);
+            String contentType = AttachmentMediaTypes.detect(new java.io.ByteArrayInputStream(header));
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            String checksum = HexFormat.of().formatHex(digest.digest(content));
-            StoredObject stored;
-            try (InputStream input = new java.io.ByteArrayInputStream(content)) {
-                stored = storage.store(input, content.length, contentType);
+            CountingInputStream counted = new CountingInputStream(new DigestInputStream(
+                    new java.io.SequenceInputStream(new java.io.ByteArrayInputStream(header), source), digest));
+            StoredObject stored = storage.store(counted, declaredLength, contentType);
+            // 저장소가 선언 길이만큼만 읽었는지, 입력이 더 남았는지까지 본다 — 짧거나 긴 본문은 둘 다 손상이다.
+            if (counted.count() != declaredLength || source.read() != -1) {
+                storage.deleteNow(stored);
+                throw new com.platform.wikibackend.common.IntegrityMismatchException(
+                        "받은 첨부 크기가 선언한 크기(" + declaredLength + "바이트)와 다릅니다");
             }
-            return new StagedObject(stored, contentType, checksum, content.length);
+            return new StagedObject(stored, contentType, HexFormat.of().formatHex(digest.digest()), declaredLength);
         } catch (IOException e) {
             throw new UncheckedIOException("이관 첨부 스테이징 실패", e);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256을 사용할 수 없습니다", e);
+        }
+    }
+
+    /** 스트림 앞 16바이트로 형식을 판정한다 — 이관 업로드 세션이 첫 파트에서 쓴다. */
+    public static String detectContentType(byte[] header) {
+        try {
+            return AttachmentMediaTypes.detect(new java.io.ByteArrayInputStream(header));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -196,25 +207,58 @@ public class AttachmentService {
      */
     public long registerStored(long userId, long pageId, String filename, String contentType,
                                long sizeBytes, String checksum, StoredObject stored) {
+        return registerImported(userId, pageId, filename, contentType, sizeBytes, checksum, stored, null).attachmentId();
+    }
+
+    /**
+     * {@link #registerStored}의 결과를 outcome까지 돌려주는 판(WIKI-2 import API).
+     *
+     * knownAttachmentId는 멱등 원장(import_origin)이 "이 원본 첨부는 전에 이 첨부로 들어왔다"고 알려 준 id다.
+     * 있으면 파일명이 아니라 그 첨부를 기준으로 판정한다 — 원본에서 이름만 바뀐 첨부가 새 첨부로 두 벌 되지 않게.
+     * 같은 내용이면 UNCHANGED이고, 방금 올린 객체는 아무도 가리키지 않으므로 커밋 뒤 지운다.
+     */
+    public Registration registerImported(long userId, long pageId, String filename, String contentType,
+                                         long sizeBytes, String checksum, StoredObject stored,
+                                         Long knownAttachmentId) {
         Page page = pages.getOwned(pageId);
-        Attachment existing = attachments
-                .findByPageIdAndFilenameAndLifecycleStatus(pageId, filename,
-                        AttachmentLifecycleStatus.CONFIRMED)
-                .orElse(null);
+        Attachment existing = null;
+        if (knownAttachmentId != null) {
+            existing = attachments.findById(knownAttachmentId)
+                    .filter(a -> a.getPageId().equals(pageId)
+                            && a.getLifecycleStatus() == AttachmentLifecycleStatus.CONFIRMED)
+                    .orElse(null);
+        }
+        if (existing == null) {
+            existing = attachments
+                    .findByPageIdAndFilenameAndLifecycleStatus(pageId, filename,
+                            AttachmentLifecycleStatus.CONFIRMED)
+                    .orElse(null);
+        }
         if (existing != null) {
             if (checksum != null && checksum.equals(existing.getChecksumSha256())) {
-                return existing.getId();
+                if (stored != null && !stored.key().equals(existing.getStorageKey())) {
+                    storage.deleteAfterCommit(stored.backend(), stored.bucket(), stored.key(), stored.version());
+                }
+                return new Registration(existing.getId(), Registration.UNCHANGED,
+                        existing.getSizeBytes(), existing.getChecksumSha256());
             }
             versions.save(com.platform.wikibackend.domain.AttachmentVersion.snapshotOf(existing));
             existing.replaceWith(contentType, sizeBytes, stored, checksum, userId);
             Attachment replaced = attachments.save(existing);
             events.afterCommit(WikiEvents.attachmentAdded(userId, replaced, page.getSpaceId()));
-            return replaced.getId();
+            return new Registration(replaced.getId(), Registration.NEW_VERSION, sizeBytes, checksum);
         }
         Attachment saved = attachments.save(Attachment.of(pageId, filename, contentType, sizeBytes,
                 stored, checksum, userId, AttachmentLifecycleStatus.CONFIRMED));
         events.afterCommit(WikiEvents.attachmentAdded(userId, saved, page.getSpaceId()));
-        return saved.getId();
+        return new Registration(saved.getId(), Registration.CREATED, sizeBytes, checksum);
+    }
+
+    /** 등록 결과 — import API 응답의 outcome 그대로. */
+    public record Registration(long attachmentId, String outcome, long sizeBytes, String checksum) {
+        public static final String CREATED = "CREATED";
+        public static final String NEW_VERSION = "NEW_VERSION";
+        public static final String UNCHANGED = "UNCHANGED";
     }
 
     /** 스테이징 결과 — 아직 어떤 페이지에도 붙지 않은 저장 객체와 그 지문. */

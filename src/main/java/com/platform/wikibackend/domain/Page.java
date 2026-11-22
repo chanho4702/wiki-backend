@@ -142,6 +142,13 @@ public class Page {
     @Column(name = "import_key", length = 200)
     private String importKey;
 
+    /**
+     * 이관 이력 자리 수(V47, WIKI-2). 문서가 버전 k+1로 태어나고 리비전 1..k를 나중에 청크로 채운다 —
+     * 청크가 채울 수 있는 범위가 정확히 이 1..k다(그 위 번호는 이관 뒤 사람이 쓴 버전일 수 있다). 0이면 자리 없음.
+     */
+    @Column(name = "import_history_slots", nullable = false)
+    private int importHistorySlots;
+
     public static Page of(Long spaceId, Long parentId, String title, String content, Long authorId) {
         return of(spaceId, parentId, title, content, authorId, PageType.PAGE, PageStatus.PUBLISHED);
     }
@@ -202,6 +209,11 @@ public class Page {
      * 이관 멱등 키를 붙인다(V38). 생성 시 한 번만 — 이미 들어온 문서의 키를 바꿀 일은 없다
      * (바꾸면 그 문서는 원본과의 연결을 잃는다).
      */
+    /** 이관 이력 자리를 예약한다(생성 시 한 번). 시작 버전은 {@link #imported}가 slots + 1로 맞춘다. */
+    public void reserveImportHistory(int slots) {
+        this.importHistorySlots = Math.max(0, slots);
+    }
+
     public void markImportKey(String importKey) {
         this.importKey = importKey == null || importKey.isBlank() ? null
                 : truncate(importKey.trim(), 200);

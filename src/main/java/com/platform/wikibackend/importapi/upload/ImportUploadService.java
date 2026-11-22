@@ -1,0 +1,568 @@
+package com.platform.wikibackend.importapi.upload;
+
+import com.platform.common.error.ConflictException;
+import com.platform.common.error.NotFoundException;
+import com.platform.wikibackend.attachment.AttachmentService;
+import com.platform.wikibackend.attachment.AttachmentStorageRouter;
+import com.platform.wikibackend.attachment.CompletedPart;
+import com.platform.wikibackend.attachment.CountingInputStream;
+import com.platform.wikibackend.attachment.MultipartTarget;
+import com.platform.wikibackend.attachment.StoredObject;
+import com.platform.wikibackend.common.IntegrityMismatchException;
+import com.platform.wikibackend.common.PayloadTooLargeException;
+import com.platform.wikibackend.importapi.ImportAttachments;
+import com.platform.wikibackend.importapi.ImportSettings;
+import com.platform.wikibackend.importapi.dto.WikiImportRequests;
+import com.platform.wikibackend.importapi.dto.WikiImportResponses;
+import com.platform.wikibackend.repository.PageRepository;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.Resource;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
+import java.io.UncheckedIOException;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.regex.Pattern;
+
+/**
+ * 이관 대형 첨부 업로드 세션(WIKI-2 W2, 계약 E-2.3) — proxy 모드.
+ *
+ * 바이트는 요청 스트림 → (파트 지문 + 이어지는 전체 지문) → 저장소 UploadPart/제자리 쓰기로 흐르고 힙에 쌓이지 않는다.
+ * DB 트랜잭션은 저장소 I/O를 감싸지 않는다 — 16MB 파트 전송 동안 커넥션을 붙들면 이관이 위키 커넥션 풀을 말린다.
+ * 상태 전이(파트 기록·완료·중단)만 짧은 트랜잭션에서 세션 행을 잠그고 한다.
+ */
+@Service
+@Slf4j
+public class ImportUploadService {
+
+    public static final String MODE_PROXY = "proxy";
+    static final String PART_PATH = "/internal/wiki/import/uploads/%s/parts/%d";
+    static final int TARGETS_PER_VIEW = 100;
+    static final int MAX_TARGETS_PER_REQUEST = 1000;
+    private static final Pattern SHA256 = Pattern.compile("^[0-9a-f]{64}$");
+    private static final Set<ImportUploadSession.Status> LIVE =
+            Set.of(ImportUploadSession.Status.OPEN, ImportUploadSession.Status.VERIFYING);
+
+    private final ImportUploadSessionRepository sessions;
+    private final ImportUploadPartRepository parts;
+    private final PageRepository pages;
+    private final AttachmentStorageRouter storage;
+    private final ImportAttachments registrar;
+    private final ImportSettings settings;
+    private final RunningDigests digests;
+    private final com.platform.wikibackend.importapi.ImportMetrics metrics;
+    private final Executor verifier;
+    private final TransactionTemplate tx;
+    private final Clock clock;
+    /** 이 노드에서 지금 검증 중인 세션 — 정리 작업이 같은 세션을 겹쳐 돌리지 않게(다른 노드와 겹쳐도 결과는 같다). */
+    private final Set<String> verifyingHere = ConcurrentHashMap.newKeySet();
+
+    public ImportUploadService(ImportUploadSessionRepository sessions, ImportUploadPartRepository parts,
+                               PageRepository pages, AttachmentStorageRouter storage, ImportAttachments registrar,
+                               ImportSettings settings, RunningDigests digests,
+                               com.platform.wikibackend.importapi.ImportMetrics metrics,
+                               @org.springframework.beans.factory.annotation.Qualifier("importUploadVerifier")
+                               Executor verifier,
+                               PlatformTransactionManager transactions, Optional<Clock> clock) {
+        this.sessions = sessions;
+        this.parts = parts;
+        this.pages = pages;
+        this.storage = storage;
+        this.registrar = registrar;
+        this.settings = settings;
+        this.digests = digests;
+        this.metrics = metrics;
+        this.verifier = verifier;
+        this.tx = new TransactionTemplate(transactions);
+        this.tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.clock = clock.orElse(Clock.systemUTC());
+    }
+
+    /** 세션 열기 결과 — created=false면 기존 세션 재개(또는 업로드 불필요). */
+    public record Begun(WikiImportResponses.UploadSession view, boolean created) {
+    }
+
+    /** complete 결과 — async=true면 202(VERIFYING, 폴링). */
+    public record Completion(WikiImportResponses.UploadSession view, boolean async) {
+    }
+
+    // ── 열기 ──
+
+    public Begun begin(long actorId, String importKey, WikiImportRequests.BeginUpload req) {
+        long pageId = required(req.pageId(), "pageId");
+        if (!pages.existsById(pageId)) throw new NotFoundException("페이지 없음: " + pageId);
+        String filename = filename(req.filename());
+        long size = required(req.sizeBytes(), "sizeBytes");
+        if (size <= 0) throw new IllegalArgumentException("sizeBytes는 1 이상이어야 합니다(빈 파일은 raw 경로를 쓰세요)");
+        if (size > settings.getMaxAttachmentBytes()) {
+            throw new PayloadTooLargeException("이관 첨부 상한(" + settings.getMaxAttachmentBytes() + "바이트)을 넘습니다");
+        }
+        String sha = sha256(req.sha256(), "sha256");
+        long partSize = settings.choosePartSize(size, req.partSizeBytes());
+        int partCount = (int) ((size + partSize - 1) / partSize);
+
+        if (importKey != null) {
+            Optional<ImportUploadSession> live = sessions.findFirstByImportKeyAndStatusIn(importKey, LIVE);
+            if (live.isPresent()) {
+                ImportUploadSession s = live.get();
+                if (s.getPageId() == pageId && s.getSizeBytes() == size && s.getSha256().equals(sha)) {
+                    return new Begun(view(s), false); // 재개 — 엔진이 receivedParts에서 이어 보낸다
+                }
+                if (s.getStatus() == ImportUploadSession.Status.VERIFYING) {
+                    throw new ConflictException("같은 원본의 이전 업로드가 검증 중입니다: " + s.getId());
+                }
+                abort(s.getId()); // 원본이 바뀌었다(델타) — 옛 세션을 버리고 새로 연다
+            }
+        }
+
+        Optional<WikiImportResponses.AttachmentRegistered> unchanged =
+                registrar.findUnchanged(pageId, filename, importKey, sha);
+        if (unchanged.isPresent()) {
+            WikiImportResponses.AttachmentRegistered a = unchanged.get();
+            return new Begun(new WikiImportResponses.UploadSession(null, pageId, filename, size, sha, partSize,
+                    partCount, MODE_PROXY, ImportUploadSession.Status.COMPLETED.name(), List.of(), 0L, null,
+                    List.of(), a, null), false);
+        }
+
+        MultipartTarget target = storage.beginMultipart(null);
+        Instant now = clock.instant();
+        ImportUploadSession session = ImportUploadSession.open(pageId, importKey, actorId, filename, size, sha,
+                partSize, partCount, target, now, now.plus(settings.getSessionTtl()));
+        try {
+            tx.executeWithoutResult(status -> sessions.saveAndFlush(session));
+        } catch (DataIntegrityViolationException race) {
+            // 같은 키로 다른 요청이 방금 열었다(부분 유니크 인덱스). 우리 저장소 업로드는 버리고 그쪽을 재개한다.
+            abortQuietly(target);
+            ImportUploadSession winner = sessions.findFirstByImportKeyAndStatusIn(importKey, LIVE)
+                    .orElseThrow(() -> race);
+            return new Begun(view(winner), false);
+        }
+        return new Begun(view(session), true);
+    }
+
+    // ── 조회 ──
+
+    public WikiImportResponses.UploadSession view(String id) {
+        return view(require(id));
+    }
+
+    public WikiImportResponses.PartTargets targets(String id, List<Integer> numbers) {
+        ImportUploadSession s = require(id);
+        if (numbers == null || numbers.isEmpty()) {
+            throw new IllegalArgumentException("numbers는 하나 이상이어야 합니다");
+        }
+        if (numbers.size() > MAX_TARGETS_PER_REQUEST) {
+            throw new IllegalArgumentException("한 번에 " + MAX_TARGETS_PER_REQUEST + "개 파트까지 요청할 수 있습니다");
+        }
+        List<WikiImportResponses.PartTarget> targets = new ArrayList<>();
+        for (Integer n : new TreeSet<>(numbers)) {
+            requirePartNumber(s, n);
+            targets.add(target(s.getId(), n));
+        }
+        return new WikiImportResponses.PartTargets(s.getId(), targets);
+    }
+
+    // ── 파트 ──
+
+    public WikiImportResponses.PartReceived uploadPart(String id, int partNumber, long contentLength,
+                                                       String partSha, InputStream body) {
+        ImportUploadSession s = require(id);
+        if (!s.isOpen()) throw new ConflictException("열린 업로드가 아닙니다(상태 " + s.getStatus() + "): " + id);
+        requirePartNumber(s, partNumber);
+        long expected = s.lengthOf(partNumber);
+        if (contentLength != expected) {
+            throw new IllegalArgumentException("파트 " + partNumber + "의 길이는 " + expected
+                    + "바이트여야 합니다(Content-Length " + contentLength + ")");
+        }
+        String declared = sha256(partSha, "X-Part-Sha256");
+
+        MessageDigest partDigest = RunningDigests.newDigest();
+        MessageDigest whole = digests.candidate(id, partNumber);
+        String detected = null;
+        String etag;
+        long counted;
+        try {
+            InputStream source = body;
+            if (partNumber == 1) {
+                byte[] header = body.readNBytes(16);
+                detected = AttachmentService.detectContentType(header);
+                source = new SequenceInputStream(new ByteArrayInputStream(header), body);
+            }
+            InputStream digesting = new DigestInputStream(source, partDigest);
+            if (whole != null) digesting = new DigestInputStream(digesting, whole);
+            CountingInputStream in = new CountingInputStream(digesting);
+            etag = storage.uploadPart(s.target(), partNumber, s.offsetOf(partNumber), in, expected);
+            counted = in.count();
+            if (counted == expected && body.read() != -1) counted++;
+        } catch (IOException e) {
+            throw new UncheckedIOException("파트 스트림 읽기 실패", e);
+        }
+        if (counted != expected) {
+            throw new IntegrityMismatchException("파트 " + partNumber + "의 받은 크기(" + counted
+                    + "바이트)가 선언(" + expected + "바이트)과 다릅니다");
+        }
+        String actual = HexFormat.of().formatHex(partDigest.digest());
+        if (!actual.equals(declared)) {
+            // 기록하지 않는다 — 같은 번호 재전송이 저장소의 파트를 덮어쓴다.
+            throw new IntegrityMismatchException("파트 " + partNumber + "의 sha256이 실제 내용과 다릅니다");
+        }
+
+        String contentType = detected;
+        long received = tx.execute(status -> {
+            ImportUploadSession locked = sessions.findByIdForUpdate(id)
+                    .orElseThrow(() -> new NotFoundException("업로드 세션 없음: " + id));
+            if (!locked.isOpen()) {
+                throw new ConflictException("업로드가 그 사이 닫혔습니다(상태 " + locked.getStatus() + "): " + id);
+            }
+            Instant now = clock.instant();
+            ImportUploadPart.Key key = new ImportUploadPart.Key(id, partNumber);
+            parts.findById(key).ifPresentOrElse(
+                    p -> p.overwrite(expected, actual, etag, now),
+                    () -> parts.save(ImportUploadPart.of(id, partNumber, expected, actual, etag, now)));
+            if (contentType != null) locked.detectedContentType(contentType);
+            locked.touch(now, now.plus(settings.getSessionTtl()));
+            parts.flush();
+            return parts.sumBytes(id);
+        });
+        digests.advance(id, partNumber, whole);
+        metrics.part(expected);
+        return new WikiImportResponses.PartReceived(id, partNumber, expected, actual, etag, received);
+    }
+
+    // ── 완료 ──
+
+    public Completion complete(String id, WikiImportRequests.CompleteUpload req) {
+        ImportUploadSession s = require(id);
+        switch (s.getStatus()) {
+            case COMPLETED -> {
+                return new Completion(view(s), false);
+            }
+            case VERIFYING -> {
+                return new Completion(view(s), true);
+            }
+            case FAILED, ABORTED -> throw new ConflictException(
+                    "끝난 업로드는 완료할 수 없습니다(상태 " + s.getStatus() + "): " + id);
+            default -> { }
+        }
+        List<ImportUploadPart> received = parts.findBySession(id);
+        Map<Integer, ImportUploadPart> byNumber = new java.util.HashMap<>();
+        received.forEach(p -> byNumber.put(p.partNumber(), p));
+        List<Integer> missing = new ArrayList<>();
+        for (int n = 1; n <= s.getPartCount(); n++) {
+            if (!byNumber.containsKey(n)) missing.add(n);
+            if (missing.size() >= 20) break;
+        }
+        if (!missing.isEmpty()) {
+            throw new ConflictException("업로드되지 않은 파트가 있습니다: "
+                    + String.join(", ", missing.stream().map(String::valueOf).toList()));
+        }
+        if (req != null && req.parts() != null) {
+            for (WikiImportRequests.CompletedPartRef ref : req.parts()) {
+                ImportUploadPart mine = ref.partNumber() == null ? null : byNumber.get(ref.partNumber());
+                if (mine == null || ref.sha256() == null || !mine.getSha256().equalsIgnoreCase(ref.sha256())) {
+                    throw new IntegrityMismatchException("파트 " + ref.partNumber() + "의 sha256이 위키 기록과 다릅니다");
+                }
+            }
+        }
+
+        boolean claimed = Boolean.TRUE.equals(tx.execute(status -> {
+            ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
+            if (!locked.isOpen()) return false;
+            locked.verifying(clock.instant());
+            return true;
+        }));
+        if (!claimed) {
+            return complete(id, null); // 다른 요청이 먼저 완료로 넘겼다 — 그 상태를 그대로 보여 준다
+        }
+
+        Optional<String> streamed = digests.finish(id, s.getPartCount());
+        if (streamed.isPresent()) {
+            finish(id, streamed.get()); // 지문이 이미 있다 — 다시 읽지 않고 즉시 끝난다
+            ImportUploadSession after = require(id);
+            if (after.getStatus() == ImportUploadSession.Status.FAILED) {
+                throw new IntegrityMismatchException(after.getFailure());
+            }
+            return new Completion(view(after), false);
+        }
+        submitVerification(id);
+        return new Completion(view(require(id)), true);
+    }
+
+    /**
+     * VERIFYING 세션을 끝까지 민다: 저장소 확정 → (필요하면) 다시 읽어 지문 계산 → 대조 → 첨부 등록.
+     * 정리 작업이 멈춘 VERIFYING을 다시 넣을 때도 이 길을 탄다 — 각 단계가 다시 불려도 같은 결과로 수렴한다.
+     *
+     * @param knownSha 스트리밍 중에 계산한 전체 지문. null이면 저장 객체를 다시 읽는다.
+     */
+    void finish(String id, String knownSha) {
+        ImportUploadSession s = require(id);
+        if (s.getStatus() != ImportUploadSession.Status.VERIFYING) return;
+        StoredObject stored;
+        try {
+            stored = completeStorage(s);
+        } catch (RuntimeException e) {
+            log.error("이관 업로드 저장소 확정 실패(재시도 대상으로 남김): session={}", id, e);
+            return; // VERIFYING 그대로 — 정리 작업이 다시 민다
+        }
+        String actual;
+        long size;
+        try {
+            if (knownSha != null) {
+                actual = knownSha;
+                size = s.getSizeBytes();
+            } else {
+                Digest d = reread(stored);
+                actual = d.sha256();
+                size = d.size();
+            }
+        } catch (RuntimeException e) {
+            log.error("이관 업로드 재검증 읽기 실패(재시도 대상으로 남김): session={}", id, e);
+            return;
+        }
+        if (size != s.getSizeBytes() || !actual.equals(s.getSha256())) {
+            storage.deleteNow(stored);
+            markFailed(id, "업로드한 파일의 sha256·크기가 선언과 다릅니다(새 세션으로 다시 보내세요)");
+            return;
+        }
+        WikiImportResponses.AttachmentRegistered registered;
+        try {
+            registered = registrar.register(s.getActorId(), s.getPageId(), s.getFilename(),
+                    s.getContentType() == null ? "application/octet-stream" : s.getContentType(),
+                    s.getSizeBytes(), s.getSha256(), stored, s.getImportKey());
+        } catch (NotFoundException pageGone) {
+            storage.deleteNow(stored);
+            markFailed(id, "대상 페이지가 없습니다: " + s.getPageId());
+            return;
+        }
+        tx.executeWithoutResult(status -> {
+            ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
+            if (locked.getStatus() == ImportUploadSession.Status.VERIFYING) {
+                locked.completed(registered.attachmentId(), registered.outcome(), clock.instant());
+                parts.deleteBySession(id); // 끝난 세션의 파트 행은 쓸모가 없다 — 표를 작게 둔다
+            }
+        });
+    }
+
+    /**
+     * 저장소 multipart를 확정한다. 이미 확정된 뒤 다시 불리면(재기동 후 재개) 확정 호출은 실패하지만 객체는
+     * 이미 있다 — 그때는 객체를 열어 보고 있으면 확정된 것으로 본다.
+     */
+    private StoredObject completeStorage(ImportUploadSession s) {
+        MultipartTarget target = s.target();
+        List<CompletedPart> completed = parts.findBySession(s.getId()).stream()
+                .map(p -> new CompletedPart(p.partNumber(), p.getEtag()))
+                .toList();
+        try {
+            return storage.completeMultipart(target, completed);
+        } catch (RuntimeException e) {
+            StoredObject guess = new StoredObject(target.backend(), target.bucket(), target.key(), null);
+            if (readable(guess)) return guess;
+            throw e;
+        }
+    }
+
+    private boolean readable(StoredObject object) {
+        try {
+            Resource r = storage.open(object.backend(), object.bucket(), object.key(), object.version());
+            if (!r.exists()) return false;
+            r.getInputStream().close();
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private record Digest(String sha256, long size) {
+    }
+
+    private Digest reread(StoredObject stored) {
+        MessageDigest digest = RunningDigests.newDigest();
+        Resource resource = storage.open(stored.backend(), stored.bucket(), stored.key(), stored.version());
+        try (InputStream in = new DigestInputStream(resource.getInputStream(), digest)) {
+            byte[] buffer = new byte[64 * 1024];
+            long size = 0;
+            int n;
+            while ((n = in.read(buffer)) > 0) size += n;
+            return new Digest(HexFormat.of().formatHex(digest.digest()), size);
+        } catch (IOException e) {
+            throw new UncheckedIOException("업로드 객체 재검증 읽기 실패", e);
+        }
+    }
+
+    void submitVerification(String id) {
+        if (!verifyingHere.add(id)) return;
+        try {
+            verifier.execute(() -> {
+                try {
+                    finish(id, null);
+                } catch (RuntimeException e) {
+                    log.error("이관 업로드 검증 실패: session={}", id, e);
+                } finally {
+                    verifyingHere.remove(id);
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            verifyingHere.remove(id); // 대기열이 찼다 — VERIFYING으로 남고 정리 작업이 나중에 다시 넣는다
+            log.warn("이관 업로드 검증 대기열이 찼습니다 — 정리 작업이 다시 시도합니다: session={}", id);
+        }
+    }
+
+    // ── 중단·정리 ──
+
+    public void abort(String id) {
+        ImportUploadSession s = require(id);
+        switch (s.getStatus()) {
+            case ABORTED -> {
+                return;
+            }
+            case COMPLETED -> throw new ConflictException("완료된 업로드는 중단할 수 없습니다: " + id);
+            case VERIFYING -> throw new ConflictException("검증 중인 업로드는 중단할 수 없습니다: " + id);
+            default -> { }
+        }
+        boolean wasOpen = s.isOpen();
+        Boolean changed = tx.execute(status -> {
+            ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
+            if (locked.getStatus() != ImportUploadSession.Status.OPEN
+                    && locked.getStatus() != ImportUploadSession.Status.FAILED) {
+                return false;
+            }
+            locked.aborted(clock.instant());
+            parts.deleteBySession(id);
+            return true;
+        });
+        digests.forget(id);
+        if (Boolean.TRUE.equals(changed) && wasOpen) {
+            abortQuietly(s.target()); // 행을 먼저 닫는다 — 그 사이 파트가 와도 기록되지 않는다(409)
+        }
+    }
+
+    /** 정리 작업: 만료된 OPEN 세션을 중단한다. @return 중단한 수 */
+    public int abortExpired(int batch) {
+        List<String> ids = sessions.findExpiredIds(ImportUploadSession.Status.OPEN, clock.instant(),
+                org.springframework.data.domain.PageRequest.of(0, batch));
+        int done = 0;
+        for (String id : ids) {
+            try {
+                abort(id);
+                done++;
+            } catch (RuntimeException e) {
+                log.warn("만료 업로드 세션 중단 실패: session={}", id, e);
+            }
+        }
+        return done;
+    }
+
+    /** 정리 작업: 오래 멈춘 VERIFYING(노드 재기동 등)을 다시 검증 대기열에 넣는다. @return 넣은 수 */
+    public int resumeStaleVerifications(java.time.Duration staleAfter, int batch) {
+        List<String> ids = sessions.findStaleIds(ImportUploadSession.Status.VERIFYING,
+                clock.instant().minus(staleAfter), org.springframework.data.domain.PageRequest.of(0, batch));
+        ids.forEach(this::submitVerification);
+        return ids.size();
+    }
+
+    // ── 내부 ──
+
+    private void markFailed(String id, String failure) {
+        tx.executeWithoutResult(status -> {
+            ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
+            locked.failed(failure, clock.instant());
+            parts.deleteBySession(id);
+        });
+    }
+
+    private void abortQuietly(MultipartTarget target) {
+        try {
+            storage.abortMultipart(target);
+        } catch (RuntimeException e) {
+            log.warn("저장소 multipart 중단 실패(수명주기 규칙이 치운다): backend={}, key={}",
+                    target.backend(), target.key(), e);
+        }
+    }
+
+    private ImportUploadSession require(String id) {
+        if (id == null || id.length() > 36) throw new NotFoundException("업로드 세션 없음: " + id);
+        return sessions.findById(id).orElseThrow(() -> new NotFoundException("업로드 세션 없음: " + id));
+    }
+
+    private static void requirePartNumber(ImportUploadSession s, Integer n) {
+        if (n == null || n < 1 || n > s.getPartCount()) {
+            throw new IllegalArgumentException("파트 번호는 1~" + s.getPartCount() + "이어야 합니다: " + n);
+        }
+    }
+
+    private WikiImportResponses.UploadSession view(ImportUploadSession s) {
+        List<Integer> receivedParts = new ArrayList<>();
+        long receivedBytes = 0;
+        if (s.getStatus() == ImportUploadSession.Status.OPEN || s.getStatus() == ImportUploadSession.Status.VERIFYING) {
+            for (ImportUploadPart p : parts.findBySession(s.getId())) {
+                receivedParts.add(p.partNumber());
+                receivedBytes += p.getSizeBytes();
+            }
+        } else if (s.getStatus() == ImportUploadSession.Status.COMPLETED) {
+            receivedBytes = s.getSizeBytes();
+        }
+        List<WikiImportResponses.PartTarget> targets = new ArrayList<>();
+        if (s.isOpen()) {
+            Set<Integer> have = new java.util.HashSet<>(receivedParts);
+            for (int n = 1; n <= s.getPartCount() && targets.size() < TARGETS_PER_VIEW; n++) {
+                if (!have.contains(n)) targets.add(target(s.getId(), n));
+            }
+        }
+        WikiImportResponses.AttachmentRegistered attachment = null;
+        if (s.getStatus() == ImportUploadSession.Status.COMPLETED && s.getAttachmentId() != null) {
+            attachment = new WikiImportResponses.AttachmentRegistered(s.getAttachmentId(),
+                    com.platform.wikibackend.attachment.AttachmentReferences.inlineUrl(s.getAttachmentId()),
+                    com.platform.wikibackend.attachment.AttachmentReferences.downloadUrl(s.getAttachmentId()),
+                    s.getOutcome(), s.getSizeBytes(), s.getSha256());
+        }
+        return new WikiImportResponses.UploadSession(s.getId(), s.getPageId(), s.getFilename(), s.getSizeBytes(),
+                s.getSha256(), s.getPartSize(), s.getPartCount(), MODE_PROXY, s.getStatus().name(), receivedParts,
+                receivedBytes, s.getExpiresAt(), targets, attachment, s.getFailure());
+    }
+
+    private static WikiImportResponses.PartTarget target(String id, int n) {
+        return new WikiImportResponses.PartTarget(n, "PUT", String.format(PART_PATH, id, n),
+                Map.of("Content-Type", "application/octet-stream"), null);
+    }
+
+    /** 첨부 파일명 — 비면 거부, 255자(attachment.filename)를 넘으면 자른다. 경로 구분자는 이름의 일부로 둔다(저장 키는 UUID). */
+    public static String filename(String raw) {
+        if (raw == null || raw.isBlank()) throw new IllegalArgumentException("filename은(는) 필수입니다");
+        String name = raw.trim();
+        return name.length() > 255 ? name.substring(0, 255) : name;
+    }
+
+    public static String sha256(String raw, String field) {
+        if (raw == null || raw.isBlank()) throw new IllegalArgumentException(field + "은(는) 필수입니다");
+        String value = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!SHA256.matcher(value).matches()) {
+            throw new IllegalArgumentException(field + "은(는) sha256 16진수 64자여야 합니다");
+        }
+        return value;
+    }
+
+    private static <T> T required(T value, String field) {
+        if (value == null) throw new IllegalArgumentException(field + "은(는) 필수입니다");
+        return value;
+    }
+}

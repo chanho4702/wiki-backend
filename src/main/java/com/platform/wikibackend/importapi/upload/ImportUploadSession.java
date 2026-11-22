@@ -1,0 +1,170 @@
+package com.platform.wikibackend.importapi.upload;
+
+import com.platform.wikibackend.attachment.MultipartTarget;
+import com.platform.wikibackend.attachment.StorageBackend;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import lombok.AccessLevel;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+
+import java.time.Instant;
+import java.util.UUID;
+
+/**
+ * 이관 대형 첨부 업로드 세션(V46, WIKI-2 W2). 위키가 저장 좌표·완료·등록을 소유한다 — 엔진은 id와 파트 번호만 안다.
+ *
+ * 상태: OPEN → (VERIFYING) → COMPLETED | FAILED | ABORTED. 종료 상태에서는 파트를 받지 않는다.
+ */
+@Entity
+@Table(name = "import_upload_session")
+@Getter
+@NoArgsConstructor(access = AccessLevel.PROTECTED)
+public class ImportUploadSession {
+
+    public enum Status { OPEN, VERIFYING, COMPLETED, FAILED, ABORTED }
+
+    @Id
+    @Column(length = 36)
+    private String id;
+
+    @Column(name = "page_id", nullable = false, updatable = false)
+    private Long pageId;
+
+    @Column(name = "import_key", length = 200, updatable = false)
+    private String importKey;
+
+    @Column(name = "actor_id", nullable = false, updatable = false)
+    private Long actorId;
+
+    @Column(nullable = false, length = 255, updatable = false)
+    private String filename;
+
+    @Column(name = "content_type", length = 100)
+    private String contentType;
+
+    @Column(name = "size_bytes", nullable = false, updatable = false)
+    private Long sizeBytes;
+
+    @Column(nullable = false, length = 64, updatable = false)
+    private String sha256;
+
+    @Column(name = "part_size", nullable = false, updatable = false)
+    private Long partSize;
+
+    @Column(name = "part_count", nullable = false, updatable = false)
+    private Integer partCount;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "storage_backend", nullable = false, length = 16, updatable = false)
+    private StorageBackend storageBackend;
+
+    @Column(name = "storage_bucket", length = 255, updatable = false)
+    private String storageBucket;
+
+    @Column(name = "storage_key", nullable = false, length = 64, updatable = false)
+    private String storageKey;
+
+    @Column(name = "storage_upload_id", nullable = false, length = 1024, updatable = false)
+    private String storageUploadId;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 16)
+    private Status status;
+
+    @Column(name = "attachment_id")
+    private Long attachmentId;
+
+    @Column(length = 16)
+    private String outcome;
+
+    @Column(length = 500)
+    private String failure;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    @Column(name = "expires_at", nullable = false)
+    private Instant expiresAt;
+
+    public static ImportUploadSession open(long pageId, String importKey, long actorId, String filename,
+                                           long sizeBytes, String sha256, long partSize, int partCount,
+                                           MultipartTarget target, Instant now, Instant expiresAt) {
+        ImportUploadSession s = new ImportUploadSession();
+        s.id = UUID.randomUUID().toString();
+        s.pageId = pageId;
+        s.importKey = importKey;
+        s.actorId = actorId;
+        s.filename = filename;
+        s.sizeBytes = sizeBytes;
+        s.sha256 = sha256;
+        s.partSize = partSize;
+        s.partCount = partCount;
+        s.storageBackend = target.backend();
+        s.storageBucket = target.bucket();
+        s.storageKey = target.key();
+        s.storageUploadId = target.uploadId();
+        s.status = Status.OPEN;
+        s.createdAt = now;
+        s.updatedAt = now;
+        s.expiresAt = expiresAt;
+        return s;
+    }
+
+    public MultipartTarget target() {
+        return new MultipartTarget(storageBackend, storageBucket, storageKey, storageUploadId);
+    }
+
+    /** 파트 n의 시작 위치와 길이(마지막 파트는 나머지). */
+    public long offsetOf(int partNumber) {
+        return (partNumber - 1L) * partSize;
+    }
+
+    public long lengthOf(int partNumber) {
+        return partNumber < partCount ? partSize : sizeBytes - offsetOf(partCount);
+    }
+
+    public boolean isOpen() {
+        return status == Status.OPEN;
+    }
+
+    public void touch(Instant now, Instant expiresAt) {
+        this.updatedAt = now;
+        this.expiresAt = expiresAt;
+    }
+
+    public void detectedContentType(String contentType) {
+        if (this.contentType == null) this.contentType = contentType;
+    }
+
+    public void verifying(Instant now) {
+        this.status = Status.VERIFYING;
+        this.updatedAt = now;
+    }
+
+    public void completed(long attachmentId, String outcome, Instant now) {
+        this.status = Status.COMPLETED;
+        this.attachmentId = attachmentId;
+        this.outcome = outcome;
+        this.failure = null;
+        this.updatedAt = now;
+    }
+
+    public void failed(String failure, Instant now) {
+        this.status = Status.FAILED;
+        this.failure = failure == null ? null : failure.substring(0, Math.min(failure.length(), 500));
+        this.updatedAt = now;
+    }
+
+    public void aborted(Instant now) {
+        this.status = Status.ABORTED;
+        this.updatedAt = now;
+    }
+}

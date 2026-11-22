@@ -18,6 +18,12 @@ public final class InternalApi {
     /** 잡 요청자 id — 감사·createdBy 폴백. 값 검증은 컨트롤러가 한다(형식 오류는 403이 아니라 400). */
     public static final String ACTOR_HEADER = "X-Actor-Id";
 
+    /** 이관 멱등 키(WIKI-2) — 엔진이 정하는 불투명 문자열. 같은 키 재요청은 새로 쓰지 않고 기존 결과를 돌려준다. */
+    public static final String IMPORT_KEY_HEADER = "X-Import-Key";
+
+    /** "true"면 그 import 요청의 문서·첨부 색인 이벤트를 보류한다(WIKI-2, 잡 마감에 스페이스 재색인). */
+    public static final String DEFER_INDEXING_HEADER = "X-Import-Defer-Indexing";
+
     public static final String ROLE = "INTERNAL";
 
     /** 거부 본문 문구 — 예전 위키 필터·거부 핸들러와 같은 값을 유지한다(호출자 계약). */

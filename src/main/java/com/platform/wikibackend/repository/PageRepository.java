@@ -21,6 +21,18 @@ public interface PageRepository extends JpaRepository<Page, Long> {
      * 부분 유니크 인덱스가 `deleted_at IS NULL`인 것과 같은 범위다.
      */
     java.util.Optional<Page> findByImportKey(String importKey);
+
+    /** 이관 배치 존재 확인(POST /internal/wiki/import/pages:exists) — 휴지통 행은 @SQLRestriction이 뺀다. */
+    @Query("select p.id as id, p.importKey as importKey from Page p where p.importKey in :keys")
+    List<IdImportKey> findIdsByImportKeyIn(@Param("keys") java.util.Collection<String> keys);
+
+    @Query("select p.id from Page p where p.id in :ids")
+    List<Long> findExistingIds(@Param("ids") java.util.Collection<Long> ids);
+
+    interface IdImportKey {
+        Long getId();
+        String getImportKey();
+    }
     List<Page> findBySpaceIdOrderById(Long spaceId);
 
     /** 형제 그룹 — 루트는 parentId가 null이라 파생 쿼리로 못 쓰고 명시 비교한다(ALM findRankGroup과 동형). */

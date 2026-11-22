@@ -1,0 +1,19 @@
+{
+  "writeBackend": "LOCAL",
+  "emulator": false,
+  "multipart": true,
+  "uploadModes": [
+    "proxy"
+  ],
+  "defaultUploadMode": "proxy",
+  "maxAttachmentBytes": 53687091200,
+  "rawMaxBytes": 16777216,
+  "partSizeBytes": 16777216,
+  "minPartSizeBytes": 5242880,
+  "maxPartSizeBytes": 536870912,
+  "maxParts": 10000,
+  "sessionTtlSeconds": 259200,
+  "importConcurrency": 16,
+  "revisionKeepCount": 100,
+  "usableBytes": null
+}

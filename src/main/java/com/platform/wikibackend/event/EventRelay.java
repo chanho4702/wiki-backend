@@ -19,6 +19,9 @@ public class EventRelay {
     private final EventPublisher publisher;
 
     public void afterCommit(EventEnvelope event) {
+        if (IndexingDeferral.suppresses(event)) {
+            return; // 이관 색인 보류 — 잡 마감의 스페이스 재색인이 보정한다(IndexingDeferral)
+        }
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCommit() { safePublish(event); }

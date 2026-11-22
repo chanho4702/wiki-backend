@@ -122,6 +122,26 @@ platform:
         path-style-access: ${WIKI_S3_PATH_STYLE_ACCESS:false}
         access-key: ${WIKI_S3_ACCESS_KEY:}
         secret-key: ${WIKI_S3_SECRET_KEY:}
+        # 테스트 에뮬레이터(s3mock)인가 — 이관 프리플라이트가 2TB 잡에 경고를 낸다(WIKI-2 D-14).
+        # 비우면 endpoint에 "s3mock"이 들어 있는지로 추정한다.
+        emulator: ${WIKI_S3_EMULATOR:}
+    import:
+      # 이관 import 경로 전용 한도(WIKI-2). 사용자 업로드 상한(WIKI_MAX_ATTACHMENT_MB·multipart)과 별개다 —
+      # 내부 경로는 게이트웨이·nginx를 거치지 않는다(엔진 → WIKI_BACKEND_URI 직통).
+      max-attachment-bytes: ${WIKI_IMPORT_MAX_ATTACHMENT_BYTES:53687091200}   # 50GiB
+      raw-max-bytes: ${WIKI_IMPORT_RAW_MAX_BYTES:16777216}                   # raw 단일 요청 16MiB
+      part-size-bytes: ${WIKI_IMPORT_PART_SIZE_BYTES:16777216}               # 업로드 세션 기본 파트
+      # 벌크헤드 — import 요청 동시 처리 상한. 넘치면 즉시 429 + Retry-After(대기열 없음).
+      max-concurrent: ${WIKI_IMPORT_MAX_CONCURRENT:16}
+      retry-after-seconds: ${WIKI_IMPORT_RETRY_AFTER_SECONDS:2}
+      upload:
+        # 미완료 세션 TTL(마지막 파트 기준). 지나면 정리 작업이 저장소 multipart를 Abort한다.
+        session-ttl: ${WIKI_IMPORT_UPLOAD_SESSION_TTL:PT72H}
+        verify-threads: ${WIKI_IMPORT_UPLOAD_VERIFY_THREADS:2}
+        janitor:
+          enabled: ${WIKI_IMPORT_UPLOAD_JANITOR_ENABLED:true}
+          interval: ${WIKI_IMPORT_UPLOAD_JANITOR_INTERVAL:PT15M}
+          stale-verifying: ${WIKI_IMPORT_UPLOAD_STALE_VERIFYING:PT30M}
     revisions:
       # 리비전 보관 정책(W25): 문서당 최근 keep-count개는 항상, 그보다 오래된 것은 retention이 지나면 정리.
       # 현재 버전은 절대 지우지 않는다. 무기한 보관으로 되돌리려면 enabled=false.

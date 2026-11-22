@@ -1,0 +1,10 @@
+{
+  "pageId": -1,
+  "results": [
+    {
+      "importKey": "confluence-dc:wiki.example.com:c-1",
+      "commentId": -1,
+      "outcome": "CREATED"
+    }
+  ]
+}

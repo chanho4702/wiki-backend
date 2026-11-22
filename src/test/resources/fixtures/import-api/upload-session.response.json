@@ -1,0 +1,27 @@
+{
+  "uploadId": "00000000-0000-0000-0000-000000000000",
+  "pageId": -1,
+  "filename": "대형 파일.bin",
+  "sizeBytes": 12582912,
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "partSizeBytes": 5242880,
+  "partCount": 3,
+  "mode": "proxy",
+  "status": "OPEN",
+  "receivedParts": [],
+  "receivedBytes": 0,
+  "expiresAt": "2026-11-25T10:00:00Z",
+  "targets": [
+    {
+      "partNumber": 1,
+      "method": "PUT",
+      "url": "/internal/wiki/import/uploads/00000000-0000-0000-0000-000000000000/parts/1",
+      "headers": {
+        "Content-Type": "application/octet-stream"
+      },
+      "expiresAt": null
+    }
+  ],
+  "attachment": null,
+  "failure": null
+}

@@ -1,0 +1,17 @@
+{
+  "spaceId": -1,
+  "parentId": null,
+  "importKey": "confluence-dc:wiki.example.com:20001",
+  "type": "page",
+  "title": "긴 이력 문서",
+  "content": "# 현재본",
+  "createdAt": "2019-03-04T05:06:07Z",
+  "updatedAt": "2021-08-09T10:11:12Z",
+  "authorId": null,
+  "importedAuthorName": "Jane Confluence",
+  "sourceUrl": null,
+  "sortOrder": null,
+  "labels": [],
+  "revisions": null,
+  "historySlots": 3
+}

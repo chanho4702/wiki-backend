@@ -1,0 +1,436 @@
+package com.platform.wikibackend.importapi;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.platform.proto.events.v1.EventEnvelope;
+import com.platform.wikibackend.TestPages;
+import com.platform.wikibackend.config.InternalApi;
+import com.platform.wikibackend.domain.Space;
+import com.platform.wikibackend.event.RecordingEventPublisher;
+import com.platform.wikibackend.repository.AttachmentRepository;
+import com.platform.wikibackend.repository.AttachmentVersionRepository;
+import com.platform.wikibackend.repository.PageCommentRepository;
+import com.platform.wikibackend.repository.PageRevisionRepository;
+import com.platform.wikibackend.repository.SpaceRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.WebApplicationContext;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/**
+ * import API 확장(WIKI-2 W3, 계약 E-2.0·E-2.5~E-2.8) — 멱등 키·청크·배치 존재 확인·키셋·스페이스·색인 보류·벌크헤드.
+ *
+ * 2TB 이관에서 실패는 예외가 아니라 일상이다(응답 유실·재시도·노드 재기동). 그래서 여기서는 "같은 요청을 두 번
+ * 보내도 결과가 하나"와 "위키가 넘치면 거절하고 기다리게 한다"를 고정한다.
+ */
+@SpringBootTest
+@ActiveProfiles("test")
+// 속성은 WikiImportApiTest와 똑같이 둔다(컨텍스트 하나 — ImportUploadApiTest 주석 참고). 벌크헤드 기본값 16·Retry-After 2.
+@TestPropertySource(properties = "platform.wiki.internal-token=test-internal-token")
+class ImportApiExtensionTest {
+
+    private static final String BASE = "/internal/wiki/import";
+    private static final String TOKEN = "test-internal-token";
+    private static final long ACTOR = 42L;
+
+    @Autowired WebApplicationContext context;
+    @Autowired ObjectMapper json;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired SpaceRepository spaces;
+    @Autowired PageCommentRepository comments;
+    @Autowired PageRevisionRepository revisions;
+    @Autowired AttachmentRepository attachments;
+    @Autowired AttachmentVersionRepository attachmentVersions;
+    @Autowired RecordingEventPublisher events;
+    @Autowired ImportBulkhead bulkhead;
+    @Autowired WikiImportService service;
+
+    MockMvc mvc;
+    long spaceId;
+
+    @BeforeEach
+    void setUp() {
+        mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
+        jdbc.update("delete from import_upload_part");
+        jdbc.update("delete from import_upload_session");
+        jdbc.update("delete from import_origin");
+        attachmentVersions.deleteAll();
+        attachments.deleteAll();
+        comments.deleteAll();
+        revisions.deleteAll();
+        TestPages.deleteAll(jdbc);
+        spaces.deleteAll();
+        spaceId = spaces.save(Space.of("EXT", "확장", null, ACTOR)).getId();
+        events.reset();
+    }
+
+    // ── 이력 청크 ──
+
+    @Test
+    void historySlots로_만든_문서는_버전_k플러스1이고_batch가_빈_자리를_채우며_재전송은_EXISTING() throws Exception {
+        long pageId = createWithSlots(3);
+        assertThat(jdbc.queryForObject("select version from page where id = ?", Integer.class, pageId)).isEqualTo(4);
+        assertThat(revisions.findByPageIdAndVersion(pageId, 4)).isPresent(); // 현재본 리비전
+        events.reset();
+
+        JsonNode first = postJson("/pages/" + pageId + "/revisions:batch", fixture("revisions-batch.request.json"));
+        assertThat(first.path("results")).extracting(r -> r.path("outcome").asText())
+                .containsExactly("CREATED", "CREATED");
+        assertShape(first, fixture("revisions-batch.response.json"));
+        JsonNode again = postJson("/pages/" + pageId + "/revisions:batch", fixture("revisions-batch.request.json"));
+        assertThat(again.path("results")).extracting(r -> r.path("outcome").asText())
+                .containsExactly("EXISTING", "EXISTING");
+
+        assertThat(revisions.findByPageIdAndVersion(pageId, 1).orElseThrow().getContent()).isEqualTo("첫 판");
+        // 제목이 없는 판은 현재 제목을 쓴다, 시각은 원본 것
+        assertThat(revisions.findByPageIdAndVersion(pageId, 2).orElseThrow().getTitle()).isEqualTo("긴 이력 문서");
+        assertThat(jdbc.queryForObject("select created_at from page_revision where page_id = ? and version = 1",
+                java.sql.Timestamp.class, pageId).toInstant()).isEqualTo(java.time.Instant.parse("2019-03-04T05:06:07Z"));
+        assertThat(jdbc.queryForObject("select version from page where id = ?", Integer.class, pageId)).isEqualTo(4);
+        assertThat(events.events).as("이력 청크는 색인 이벤트를 만들지 않는다").isEmpty();
+    }
+
+    @Test
+    void 예약_범위_밖_position은_400_slots와_revisions_동시_사용과_보관_개수_초과도_400() throws Exception {
+        long pageId = createWithSlots(2);
+        ObjectNode body = fixture("revisions-batch.request.json");
+        ((ObjectNode) body.withArray("revisions").get(1)).put("position", 3);
+        mvc.perform(internal(post(BASE + "/pages/{id}/revisions:batch", pageId))
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isBadRequest());
+
+        ObjectNode both = fixture("create-page.request.json");
+        both.put("spaceId", spaceId);
+        both.put("historySlots", 2);
+        mvc.perform(internal(post(BASE + "/pages")).contentType(MediaType.APPLICATION_JSON).content(both.toString()))
+                .andExpect(status().isBadRequest());
+
+        ObjectNode tooMany = fixture("create-page-history-slots.request.json");
+        tooMany.put("spaceId", spaceId);
+        tooMany.put("historySlots", 6); // 테스트 keep-count = 5
+        mvc.perform(internal(post(BASE + "/pages")).contentType(MediaType.APPLICATION_JSON).content(tooMany.toString()))
+                .andExpect(status().isBadRequest());
+    }
+
+    // ── 댓글 ──
+
+    @Test
+    void 댓글은_같은_import_key로_두_번_보내도_하나이고_사람이_지운_댓글은_되살리지_않는다() throws Exception {
+        long pageId = createWithSlots(0);
+        JsonNode first = postComment(pageId, "c-key");
+        JsonNode second = postComment(pageId, "c-key");
+        assertThat(first.path("outcome").asText()).isEqualTo("CREATED");
+        assertThat(second.path("outcome").asText()).isEqualTo("EXISTING");
+        assertThat(second.path("commentId").asLong()).isEqualTo(first.path("commentId").asLong());
+        assertThat(comments.countByPageId(pageId)).isEqualTo(1);
+
+        comments.deleteById(first.path("commentId").asLong());
+        JsonNode third = postComment(pageId, "c-key");
+        assertThat(third.path("outcome").asText()).isEqualTo("DELETED");
+        assertThat(comments.countByPageId(pageId)).isZero();
+    }
+
+    @Test
+    void 같은_키_동시_두_요청도_댓글은_하나로_수렴한다() throws Exception {
+        long pageId = createWithSlots(0);
+        var req = new com.platform.wikibackend.importapi.dto.WikiImportRequests.CreateComment(
+                null, null, "동시", "본문", null);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Callable<Long> call = () -> service.createComment(ACTOR, pageId, req, "race-key").commentId();
+            List<Future<Long>> results = pool.invokeAll(List.of(call, call));
+            assertThat(results.get(0).get()).isEqualTo(results.get(1).get());
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(comments.countByPageId(pageId)).isEqualTo(1);
+    }
+
+    @Test
+    void 댓글_배치는_부모를_import_key로_잇고_못_찾은_부모는_그_항목만_PARENT_NOT_FOUND() throws Exception {
+        long pageId = createWithSlots(0);
+        ObjectNode body = fixture("comments-batch.request.json");
+        ObjectNode orphan = ((ArrayNode) body.withArray("comments")).addObject();
+        orphan.put("importKey", "c-orphan");
+        orphan.put("parentImportKey", "없는-부모");
+        orphan.put("body", "고아");
+
+        JsonNode result = postJson("/pages/" + pageId + "/comments:batch", body);
+
+        assertThat(result.path("results")).extracting(r -> r.path("outcome").asText())
+                .containsExactly("CREATED", "CREATED", "PARENT_NOT_FOUND");
+        long parent = result.path("results").get(0).path("commentId").asLong();
+        long child = result.path("results").get(1).path("commentId").asLong();
+        assertThat(comments.findById(child).orElseThrow().getParentId()).isEqualTo(parent);
+        assertShape(result, fixture("comments-batch.response.json"));
+
+        JsonNode again = postJson("/pages/" + pageId + "/comments:batch", fixture("comments-batch.request.json"));
+        assertThat(again.path("results")).extracting(r -> r.path("outcome").asText())
+                .containsExactly("EXISTING", "EXISTING");
+        assertThat(comments.countByPageId(pageId)).isEqualTo(2);
+    }
+
+    @Test
+    void 댓글_배치_항목에_import_key가_없으면_400() throws Exception {
+        long pageId = createWithSlots(0);
+        ObjectNode body = fixture("comments-batch.request.json");
+        ((ObjectNode) body.withArray("comments").get(0)).putNull("importKey");
+        mvc.perform(internal(post(BASE + "/pages/{id}/comments:batch", pageId))
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isBadRequest());
+        assertThat(comments.countByPageId(pageId)).isZero();
+    }
+
+    // ── 존재 확인·키셋·검증 조회 ──
+
+    @Test
+    void 배치_존재_확인은_살아_있는_id와_import_key_대응을_돌려준다() throws Exception {
+        long pageId = createWithSlots(0);
+        ObjectNode body = fixture("pages-exist.request.json");
+        body.putArray("ids").add(pageId).add(999_999L);
+        body.putArray("importKeys").add("confluence-dc:wiki.example.com:20001").add("없는-키");
+
+        JsonNode result = postJson("/pages:exists", body);
+
+        assertThat(result.path("existing")).extracting(JsonNode::asLong).containsExactly(pageId);
+        assertThat(result.path("byImportKey").path("confluence-dc:wiki.example.com:20001").asLong()).isEqualTo(pageId);
+        assertThat(result.path("byImportKey").has("없는-키")).isFalse();
+        assertShape(result, fixture("pages-exist.response.json"));
+    }
+
+    @Test
+    void 첨부_키셋은_id순으로_나눠_주고_마지막에_nextAfter가_null이다() throws Exception {
+        long pageId = createWithSlots(0);
+        for (int i = 0; i < 3; i++) {
+            byte[] content = ("file-" + i).getBytes(StandardCharsets.UTF_8);
+            mvc.perform(internal(put(BASE + "/pages/{id}/attachments/raw", pageId))
+                            .header("X-Content-Sha256", sha256(content))
+                            .header("X-Filename", "f" + i + ".txt")
+                            .contentType(MediaType.APPLICATION_OCTET_STREAM).content(content))
+                    .andExpect(status().isOk());
+        }
+
+        JsonNode first = getJson("/pages/" + pageId + "/attachments?limit=2");
+        assertThat(first.path("attachments")).hasSize(2);
+        long cursor = first.path("nextAfter").asLong();
+        JsonNode second = getJson("/pages/" + pageId + "/attachments?limit=2&after=" + cursor);
+        assertThat(second.path("attachments")).hasSize(1);
+        assertThat(second.path("nextAfter").isNull()).isTrue();
+        assertThat(second.path("attachments").get(0).path("filename").asText()).isEqualTo("f2.txt");
+        assertShape(second, fixture("attachment-page.response.json"));
+
+        JsonNode view = getJson("/pages/" + pageId + "?includeAttachments=false");
+        assertThat(view.path("attachments")).isEmpty();
+        assertThat(view.path("attachmentCount").asLong()).isEqualTo(3);
+        assertThat(getJson("/pages/" + pageId).path("attachments")).hasSize(3); // 기본은 호환(true)
+
+        mvc.perform(internal(get(BASE + "/pages/{id}/attachments", pageId).param("limit", "1001")))
+                .andExpect(status().isBadRequest());
+    }
+
+    // ── 스페이스 ──
+
+    @Test
+    void 스페이스_생성은_키_멱등이고_새로_만들면_요청자에게_ADMIN을_준다() throws Exception {
+        JsonNode created = postJson("/spaces", fixture("create-space.request.json"));
+        assertThat(created.path("outcome").asText()).isEqualTo("CREATED");
+        assertThat(created.path("adminGranted").asBoolean()).isTrue();
+        assertShape(created, fixture("create-space.response.json"));
+
+        JsonNode existing = postJson("/spaces", fixture("create-space.request.json"));
+        assertThat(existing.path("outcome").asText()).isEqualTo("EXISTING");
+        assertThat(existing.path("spaceId").asLong()).isEqualTo(created.path("spaceId").asLong());
+        assertThat(spaces.findAll()).extracting(Space::getKey).containsExactlyInAnyOrder("EXT", "MIG");
+    }
+
+    @Test
+    void 스페이스_집계는_문서_첨부_댓글_리비전을_세고_휴지통은_뺀다() throws Exception {
+        long pageId = createWithSlots(2);
+        postJson("/pages/" + pageId + "/revisions:batch", fixture("revisions-batch.request.json"));
+        postComment(pageId, "stat-c");
+        byte[] content = "abc".getBytes(StandardCharsets.UTF_8);
+        mvc.perform(internal(put(BASE + "/pages/{id}/attachments/raw", pageId))
+                        .header("X-Content-Sha256", sha256(content)).header("X-Filename", "a.txt")
+                        .contentType(MediaType.APPLICATION_OCTET_STREAM).content(content))
+                .andExpect(status().isOk());
+        long trashed = createWithSlots(0, "trash-key");
+        jdbc.update("update page set deleted_at = now() where id = ?", trashed);
+
+        JsonNode stats = getJson("/spaces/" + spaceId + "/stats");
+
+        assertThat(stats.path("pageCount").asLong()).isEqualTo(1);
+        assertThat(stats.path("importedPageCount").asLong()).isEqualTo(1);
+        assertThat(stats.path("attachmentCount").asLong()).isEqualTo(1);
+        assertThat(stats.path("attachmentBytes").asLong()).isEqualTo(3);
+        assertThat(stats.path("commentCount").asLong()).isEqualTo(1);
+        assertThat(stats.path("revisionCount").asLong()).isEqualTo(3);
+        assertThat(stats.path("openUploadSessions").asLong()).isZero();
+        assertShape(stats, fixture("space-stats.response.json"));
+    }
+
+    // ── 색인 보류·재색인 ──
+
+    @Test
+    void 색인_보류_헤더가_있으면_문서_첨부_이벤트가_없고_재색인이_한_번에_다시_발행한다() throws Exception {
+        ObjectNode body = fixture("create-page-history-slots.request.json");
+        body.put("spaceId", spaceId);
+        long pageId = body(mvc.perform(internal(post(BASE + "/pages"))
+                        .header(InternalApi.DEFER_INDEXING_HEADER, "true")
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isOk())).path("pageId").asLong();
+        byte[] content = "deferred".getBytes(StandardCharsets.UTF_8);
+        mvc.perform(internal(put(BASE + "/pages/{id}/attachments/raw", pageId))
+                        .header(InternalApi.DEFER_INDEXING_HEADER, "true")
+                        .header("X-Content-Sha256", sha256(content)).header("X-Filename", "d.txt")
+                        .contentType(MediaType.APPLICATION_OCTET_STREAM).content(content))
+                .andExpect(status().isOk());
+        assertThat(events.events).as("보류 중에는 색인 이벤트가 없다").isEmpty();
+
+        JsonNode queued = body(mvc.perform(internal(post(BASE + "/spaces/{id}/reindex", spaceId)))
+                .andExpect(status().isAccepted()));
+        assertShape(queued, fixture("space-reindex.response.json"));
+
+        for (int i = 0; i < 50 && events.events.size() < 2; i++) Thread.sleep(50);
+        assertThat(events.events).extracting(EventEnvelope::getPayloadCase).containsExactlyInAnyOrder(
+                EventEnvelope.PayloadCase.PAGE_UPDATED, EventEnvelope.PayloadCase.ATTACHMENT_ADDED);
+
+        // 보류 스위치는 요청이 끝나면 꺼진다 — 헤더 없는 다음 요청은 평소처럼 쏜다
+        events.reset();
+        ObjectNode normal = fixture("create-page-history-slots.request.json");
+        normal.put("spaceId", spaceId);
+        normal.put("importKey", "normal-key");
+        postJson("/pages", normal);
+        assertThat(events.events).extracting(EventEnvelope::getPayloadCase)
+                .containsExactly(EventEnvelope.PayloadCase.PAGE_CREATED);
+    }
+
+    // ── 벌크헤드 ──
+
+    @Test
+    void 동시_처리_한도를_넘으면_429와_Retry_After를_주고_자리가_나면_다시_받는다() throws Exception {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        List<MockHttpServletRequest> held = new java.util.ArrayList<>();
+        int capacity = bulkhead.availablePermits();
+        assertThat(capacity).isEqualTo(16);
+        for (int i = 0; i < capacity; i++) { // 다른 import 요청 16개가 처리 중인 상태를 만든다
+            MockHttpServletRequest request = new MockHttpServletRequest();
+            bulkhead.preHandle(request, response, null);
+            held.add(request);
+        }
+        try {
+            mvc.perform(internal(get(BASE + "/storage-info")))
+                    .andExpect(status().isTooManyRequests())
+                    .andExpect(header().string("Retry-After", "2"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers
+                            .jsonPath("$.error").exists());
+        } finally {
+            held.forEach(request -> bulkhead.afterCompletion(request, response, null, null));
+        }
+        mvc.perform(internal(get(BASE + "/storage-info"))).andExpect(status().isOk());
+        assertThat(bulkhead.availablePermits()).isEqualTo(capacity);
+    }
+
+    @Test
+    void 저장소_정보는_좌표_없이_종류와_한도만_준다() throws Exception {
+        JsonNode info = getJson("/storage-info");
+        assertThat(info.path("writeBackend").asText()).isEqualTo("LOCAL");
+        assertThat(info.path("uploadModes")).extracting(JsonNode::asText).containsExactly("proxy");
+        assertThat(info.path("importConcurrency").asInt()).isEqualTo(16);
+        assertThat(info.path("revisionKeepCount").asInt()).isEqualTo(5);
+        assertThat(info.path("usableBytes").asLong()).isPositive();
+        assertShape(info, fixture("storage-info.response.json"));
+    }
+
+    // ── 도우미 ──
+
+    private long createWithSlots(int slots) throws Exception {
+        return createWithSlots(slots, "confluence-dc:wiki.example.com:20001");
+    }
+
+    private long createWithSlots(int slots, String importKey) throws Exception {
+        ObjectNode body = fixture("create-page-history-slots.request.json");
+        body.put("spaceId", spaceId);
+        body.put("historySlots", slots);
+        body.put("importKey", importKey);
+        return postJson("/pages", body).path("pageId").asLong();
+    }
+
+    private JsonNode postComment(long pageId, String key) throws Exception {
+        return body(mvc.perform(internal(post(BASE + "/pages/{id}/comments", pageId))
+                        .header(InternalApi.IMPORT_KEY_HEADER, key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(fixture("create-comment.request.json").toString()))
+                .andExpect(status().isOk()));
+    }
+
+    private JsonNode postJson(String path, JsonNode body) throws Exception {
+        return body(mvc.perform(internal(post(BASE + path))
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isOk()));
+    }
+
+    private JsonNode getJson(String path) throws Exception {
+        return body(mvc.perform(internal(get(BASE + path))).andExpect(status().isOk()));
+    }
+
+    private static MockHttpServletRequestBuilder internal(MockHttpServletRequestBuilder request) {
+        return request.header(InternalApi.TOKEN_HEADER, TOKEN).header(InternalApi.ACTOR_HEADER, ACTOR);
+    }
+
+    private JsonNode body(ResultActions result) throws Exception {
+        return json.readTree(result.andReturn().getResponse().getContentAsByteArray());
+    }
+
+    private ObjectNode fixture(String name) {
+        try (InputStream in = getClass().getResourceAsStream("/fixtures/import-api/" + name)) {
+            assertThat(in).as("픽스처 없음: " + name).isNotNull();
+            return (ObjectNode) json.readTree(in);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void assertShape(JsonNode actual, JsonNode expected) {
+        ImportUploadApiTest.assertShape(actual, expected);
+    }
+
+    private static String sha256(byte[] content) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}

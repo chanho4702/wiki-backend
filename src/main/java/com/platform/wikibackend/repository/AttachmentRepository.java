@@ -16,6 +16,21 @@ import com.platform.wikibackend.attachment.AttachmentLifecycleStatus;
 
 public interface AttachmentRepository extends JpaRepository<Attachment, Long> {
     List<Attachment> findByPageId(Long pageId);
+
+    /** 이관 검증용 키셋(GET /internal/wiki/import/pages/{id}/attachments?after=) — 확정 첨부만, id 오름차순. */
+    @org.springframework.data.jpa.repository.Query("""
+            select a from Attachment a
+             where a.pageId = :pageId and a.lifecycleStatus = :status and a.id > :after
+             order by a.id
+            """)
+    List<Attachment> findPageAfter(@org.springframework.data.repository.query.Param("pageId") Long pageId,
+                                   @org.springframework.data.repository.query.Param("status")
+                                   com.platform.wikibackend.attachment.AttachmentLifecycleStatus status,
+                                   @org.springframework.data.repository.query.Param("after") long after,
+                                   org.springframework.data.domain.Pageable page);
+
+    long countByPageIdAndLifecycleStatus(Long pageId,
+                                         com.platform.wikibackend.attachment.AttachmentLifecycleStatus status);
     void deleteByPageId(Long pageId);
 
     /** 같은 페이지에 같은 이름으로 이미 확정된 첨부 — 재업로드를 새 행이 아니라 새 버전으로 만든다. */
