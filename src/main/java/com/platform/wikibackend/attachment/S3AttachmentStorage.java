@@ -7,16 +7,25 @@ import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
+import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.NoSuchUploadException;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.s3.model.UploadPartRequest;
+import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 
 import java.io.InputStream;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Predicate;
 
@@ -116,7 +125,77 @@ public class S3AttachmentStorage implements AttachmentStorage, AttachmentObjectI
         }
     }
 
+    // ── 멀티파트(S-37): CreateMultipartUpload / UploadPart / Complete / Abort ──
+    // 미완료 업로드는 abort하지 않으면 저장소에 파트로 남아 용량을 먹는다 — 위키 정리 작업이
+    // TTL 지난 세션을 abort하고, 운영에서는 버킷 수명주기 규칙(AbortIncompleteMultipartUpload)을 함께 건다.
+
+    @Override
+    public MultipartTarget beginMultipart(String contentType) {
+        String key = UUID.randomUUID().toString();
+        try {
+            CreateMultipartUploadRequest.Builder request = CreateMultipartUploadRequest.builder()
+                    .bucket(bucket).key(key);
+            if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
+            String uploadId = client.createMultipartUpload(request.build()).uploadId();
+            return new MultipartTarget(backend(), bucket, key, uploadId);
+        } catch (RuntimeException e) {
+            throw new ServiceUnavailableException("S3 멀티파트 업로드 생성 실패", e);
+        }
+    }
+
+    @Override
+    public String uploadPart(MultipartTarget target, int partNumber, long offset, InputStream input, long length) {
+        try {
+            UploadPartResponse response = client.uploadPart(UploadPartRequest.builder()
+                    .bucket(requireBucket(target.bucket()))
+                    .key(target.key())
+                    .uploadId(target.uploadId())
+                    .partNumber(partNumber)
+                    .contentLength(length)
+                    .build(), RequestBody.fromInputStream(input, length));
+            return response.eTag();
+        } catch (RuntimeException e) {
+            throw new ServiceUnavailableException("S3 파트 업로드 실패", e);
+        }
+    }
+
+    @Override
+    public StoredObject completeMultipart(MultipartTarget target, List<CompletedPart> parts) {
+        try {
+            List<software.amazon.awssdk.services.s3.model.CompletedPart> completed = parts.stream()
+                    .map(p -> software.amazon.awssdk.services.s3.model.CompletedPart.builder()
+                            .partNumber(p.partNumber()).eTag(p.etag()).build())
+                    .toList();
+            CompleteMultipartUploadResponse response = client.completeMultipartUpload(
+                    CompleteMultipartUploadRequest.builder()
+                            .bucket(requireBucket(target.bucket()))
+                            .key(target.key())
+                            .uploadId(target.uploadId())
+                            .multipartUpload(CompletedMultipartUpload.builder().parts(completed).build())
+                            .build());
+            return new StoredObject(backend(), target.bucket(), target.key(), response.versionId());
+        } catch (RuntimeException e) {
+            throw new ServiceUnavailableException("S3 멀티파트 업로드 확정 실패", e);
+        }
+    }
+
+    @Override
+    public void abortMultipart(MultipartTarget target) {
+        try {
+            client.abortMultipartUpload(AbortMultipartUploadRequest.builder()
+                    .bucket(requireBucket(target.bucket()))
+                    .key(target.key())
+                    .uploadId(target.uploadId())
+                    .build());
+        } catch (NoSuchUploadException alreadyGone) {
+            // 이미 끝났거나 저장소 수명주기 규칙이 먼저 치웠다 — 정리 목적은 달성됐다.
+        } catch (RuntimeException e) {
+            throw new ServiceUnavailableException("S3 멀티파트 업로드 중단 실패", e);
+        }
+    }
+
     private String requireBucket(String bucket) {
+
         if (bucket == null || bucket.isBlank()) {
             throw new IllegalArgumentException("S3 첨부 bucket 메타데이터가 없습니다");
         }

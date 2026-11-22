@@ -3,6 +3,7 @@ package com.platform.wikibackend.attachment;
 import org.springframework.core.io.Resource;
 
 import java.io.InputStream;
+import java.util.List;
 
 public interface AttachmentStorage {
     StorageBackend backend();
@@ -12,4 +13,25 @@ public interface AttachmentStorage {
     Resource open(String bucket, String key, String version);
 
     boolean delete(String bucket, String key, String version);
+
+    // ── 멀티파트(이관 대형 첨부, WIKI-2 W2) ──
+    // 단일 PUT은 S3에서 5GB가 상한이고 중간 실패 시 전부 다시 보내야 한다(S-37). 파트 단위로 받으면
+    // 크기 상한이 사라지고 끊긴 곳부터 이어 보낼 수 있다. 바이트는 전부 스트림으로만 지난다.
+
+    /** 업로드를 연다. 완성 전에는 어떤 첨부 행도 이 객체를 가리키지 않는다. */
+    MultipartTarget beginMultipart(String contentType);
+
+    /**
+     * 파트 하나를 쓴다. 같은 번호를 다시 쓰면 덮어쓴다(재전송 멱등).
+     *
+     * @param offset 파일 안의 시작 위치(로컬 append가 쓴다 — S3는 번호만 본다)
+     * @return 저장소가 준 파트 식별자(S3 ETag, 로컬은 null)
+     */
+    String uploadPart(MultipartTarget target, int partNumber, long offset, InputStream input, long length);
+
+    /** 파트를 이어 붙여 객체를 확정한다. 파트는 번호 오름차순이어야 한다. */
+    StoredObject completeMultipart(MultipartTarget target, List<CompletedPart> parts);
+
+    /** 미완료 업로드를 버린다. 이미 없으면 조용히 끝난다(정리 작업이 여러 번 불러도 무해). */
+    void abortMultipart(MultipartTarget target);
 }

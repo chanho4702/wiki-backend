@@ -92,6 +92,66 @@ class S3AttachmentStorageIntegrationTest {
         }
     }
 
+    /**
+     * 운영 저장소(s3mock)에서 멀티파트가 실제로 도는지(WIKI-2 W2) — 5MiB 파트 2개 + 꼬리 파트,
+     * 순서 없이 보내고 2번은 재전송. 확정한 객체가 원본과 바이트 단위로 같아야 한다.
+     */
+    @Test
+    void 멀티파트_업로드를_순서_없이_보내고_재전송해도_확정본이_원본과_같다() throws Exception {
+        URI endpoint = URI.create("http://" + S3MOCK.getHost() + ":" + S3MOCK.getMappedPort(9090));
+        try (S3Client client = newClient(endpoint)) {
+            client.createBucket(b -> b.bucket("wiki-multipart"));
+            S3AttachmentStorage storage = new S3AttachmentStorage(client, "wiki-multipart");
+            long part = 5L * 1024 * 1024;
+            long size = 2 * part + 777;
+            MultipartTarget target = storage.beginMultipart("application/octet-stream");
+            java.util.Map<Integer, String> etags = new java.util.TreeMap<>();
+            for (int n : new int[]{2, 3, 1, 2}) {
+                long offset = (n - 1) * part;
+                long length = n == 3 ? size - 2 * part : part;
+                try (java.io.InputStream in = com.platform.wikibackend.support.SyntheticBytes.slice(11, offset, length)) {
+                    etags.put(n, storage.uploadPart(target, n, offset, in, length));
+                }
+            }
+            assertThat(etags.values()).allSatisfy(e -> assertThat(e).isNotBlank());
+
+            StoredObject stored = storage.completeMultipart(target, etags.entrySet().stream()
+                    .map(e -> new CompletedPart(e.getKey(), e.getValue())).toList());
+
+            java.security.MessageDigest d = java.security.MessageDigest.getInstance("SHA-256");
+            long read = 0;
+            try (java.io.InputStream in = storage.open(stored.bucket(), stored.key(), stored.version()).getInputStream()) {
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while ((n = in.read(buf)) > 0) { d.update(buf, 0, n); read += n; }
+            }
+            assertThat(read).isEqualTo(size);
+            assertThat(java.util.HexFormat.of().formatHex(d.digest()))
+                    .isEqualTo(com.platform.wikibackend.support.SyntheticBytes.sha256(11, 0, size));
+        }
+    }
+
+    @Test
+    void 멀티파트를_중단하면_완성할_수_없고_다시_중단해도_무해하다() throws Exception {
+        URI endpoint = URI.create("http://" + S3MOCK.getHost() + ":" + S3MOCK.getMappedPort(9090));
+        try (S3Client client = newClient(endpoint)) {
+            client.createBucket(b -> b.bucket("wiki-multipart-abort"));
+            S3AttachmentStorage storage = new S3AttachmentStorage(client, "wiki-multipart-abort");
+            MultipartTarget target = storage.beginMultipart(null);
+            String etag;
+            try (java.io.InputStream in = com.platform.wikibackend.support.SyntheticBytes.slice(3, 0, 1024)) {
+                etag = storage.uploadPart(target, 1, 0, in, 1024);
+            }
+
+            storage.abortMultipart(target);
+            storage.abortMultipart(target);
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    storage.completeMultipart(target, List.of(new CompletedPart(1, etag))))
+                    .isInstanceOf(com.platform.common.error.ServiceUnavailableException.class);
+        }
+    }
+
     private static S3Client newClient(URI endpoint) {
         return S3Client.builder()
                 .endpointOverride(endpoint)

@@ -40,6 +40,33 @@ public class AttachmentStorageRouter {
         return require(backend).open(bucket, key, version);
     }
 
+    /** 신규 쓰기가 가는 저장소 — 이관 프리플라이트(storage-info)가 읽는다. */
+    public StorageBackend writeBackend() {
+        return writeBackend;
+    }
+
+    /** 멀티파트는 항상 신규 쓰기 저장소에서 연다. 이후 파트·완료·중단은 좌표의 backend를 따른다. */
+    public MultipartTarget beginMultipart(String contentType) {
+        return require(writeBackend).beginMultipart(contentType);
+    }
+
+    public String uploadPart(MultipartTarget target, int partNumber, long offset, InputStream input, long length) {
+        return require(target.backend()).uploadPart(target, partNumber, offset, input, length);
+    }
+
+    public StoredObject completeMultipart(MultipartTarget target, List<CompletedPart> parts) {
+        return require(target.backend()).completeMultipart(target, parts);
+    }
+
+    public void abortMultipart(MultipartTarget target) {
+        require(target.backend()).abortMultipart(target);
+    }
+
+    /** 확정 전 실패 정리용 — 지우지 못해도 요청은 막지 않는다(고아 객체 WARN). */
+    public void deleteNow(StoredObject object) {
+        deleteQuietly(object.backend(), object.bucket(), object.key(), object.version());
+    }
+
     /** 업로드 DB 트랜잭션이 실패하면 먼저 저장한 객체를 치운다. */
     public void deleteAfterRollback(StoredObject object) {
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
