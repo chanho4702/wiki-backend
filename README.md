@@ -226,7 +226,7 @@ alm-backend·org-service와 맞춘 플랫폼 공통 규칙이라 여기만 바�
 | GET | `/spaces/{id}/pages?title=` | → `{pages:[{pageId, title, type}]}` (중복이면 여러 건) |
 | GET | `/spaces/{id}` | → `{spaceId, key, name}` |
 | PUT | `/pages/{id}/attachments/raw` | 본문 = 바이트(≤`WIKI_IMPORT_RAW_MAX_BYTES`), `X-Content-Sha256`·`X-Filename`(RFC 5987)·`X-Import-Key` → `{attachmentId, inlineUrl, downloadUrl, outcome, sizeBytes, sha256}` |
-| POST·GET·PUT·POST·DELETE | `/uploads`, `/uploads/{id}`, `/uploads/{id}/parts/{n}`(+`/parts?numbers=`), `/uploads/{id}/complete` | 대형 첨부 업로드 세션(proxy). 파트는 `X-Part-Sha256`, complete는 200 `COMPLETED` 또는 202 `VERIFYING`(폴링) |
+| POST·GET·PUT·POST·DELETE | `/uploads`, `/uploads/{id}`, `/uploads/{id}/parts/{n}`(+`/parts?numbers=`), `/uploads/{id}/complete` | 대형 첨부 업로드 세션. S3면 presigned 파트 URL(기본, 프로브 실패 시 proxy), 그 외 proxy. proxy 파트는 `X-Part-Sha256`, complete는 200 `COMPLETED` 또는 202 `VERIFYING`(폴링) |
 | POST | `/pages/{id}/revisions:batch` | `{revisions:[{position,…}]}` → `{pageId, results[{position, outcome}]}` — `POST /pages`의 `historySlots`가 예약한 자리 |
 | POST | `/pages/{id}/comments:batch` | `{comments:[{importKey, parentImportKey?, …}]}` → `{pageId, results[{importKey, commentId, outcome}]}` |
 | POST | `/pages:exists` | `{ids[], importKeys[]}`(각 ≤500) → `{existing[], byImportKey{}}` |
@@ -467,6 +467,8 @@ Document IR 스키마·정규화기·DC 클라이언트·잡 워커·보고서·
 | `WIKI_IMPORT_UPLOAD_JANITOR_ENABLED` / `_INTERVAL` / `WIKI_IMPORT_UPLOAD_STALE_VERIFYING` | `true` / `PT15M` / `PT30M` | 업로드 세션 정리 작업 |
 | `WIKI_IMPORT_UPLOAD_VERIFY_THREADS` | `2` | 업로드 재검증(저장 객체 재읽기) 풀 |
 | `WIKI_IMPORT_MAX_CONCURRENT` / `WIKI_IMPORT_RETRY_AFTER_SECONDS` | `16` / `2` | import 벌크헤드 — 초과 시 429 + Retry-After |
+| `WIKI_IMPORT_UPLOAD_MODE` / `WIKI_IMPORT_PRESIGN_TTL` | `auto` / `PT15M` | 이관 업로드 모드 — auto: S3면 presign 왕복 프로브 성공 시 presigned(바이트가 위키를 지나지 않음), 아니면 proxy로 강등. presigned URL 만료 |
+| `WIKI_S3_PRESIGN_ENDPOINT` | 빈 값(=`WIKI_S3_ENDPOINT`) | presigned URL 서명 endpoint — 이관 엔진이 닿는 주소 |
 | `WIKI_S3_EMULATOR` | 빈 값(추정) | s3mock 같은 에뮬레이터인가(`storage-info.emulator`). 비면 endpoint에 `s3mock`이 있는지로 추정 |
 
 ## 테스트와 배포
