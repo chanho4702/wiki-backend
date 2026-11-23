@@ -24,6 +24,7 @@ CREATE TABLE import_upload_session (
     upload_mode           VARCHAR(16)  NOT NULL CHECK (upload_mode IN ('presigned', 'proxy')),
     status                VARCHAR(16)  NOT NULL
         CHECK (status IN ('OPEN', 'VERIFYING', 'COMPLETED', 'FAILED', 'ABORTED')),
+    defer_indexing        BOOLEAN      NOT NULL DEFAULT FALSE, -- complete 요청의 색인 보류 — 비동기 검증 스레드가 이어받는다
     attachment_id         BIGINT,                             -- COMPLETED 결과(FK 없음: 첨부가 지워져도 세션 이력은 남는다)
     outcome               VARCHAR(16),
     failure               VARCHAR(500),

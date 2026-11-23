@@ -50,10 +50,33 @@ public class ImportAttachments {
     public Optional<WikiImportResponses.AttachmentRegistered> findUnchanged(long pageId, String filename,
                                                                             String importKey, String sha256) {
         if (sha256 == null) return Optional.empty();
-        return requiresNew.execute(status -> current(pageId, filename, importKey)
-                .filter(a -> sha256.equals(a.getChecksumSha256()))
-                .map(a -> registered(a.getId(), AttachmentService.Registration.UNCHANGED,
-                        a.getSizeBytes(), a.getChecksumSha256())));
+        try {
+            return requiresNew.execute(status -> matchAndRemember(pageId, filename, importKey, sha256));
+        } catch (DataIntegrityViolationException race) {
+            // 같은 키의 원장을 다른 요청이 방금 넣었다 — 다시 보면 그 원장으로 같은 결론이 난다.
+            return requiresNew.execute(status -> matchAndRemember(pageId, filename, importKey, sha256));
+        }
+    }
+
+    /**
+     * 같은 내용이 있으면 UNCHANGED. 이때도 키→첨부 원장을 남긴다(Codex 61 P2) — 파일명으로 찾은 경우 원장이 없으면 대조
+     * 키셋에서 빠지고, 원본에서 이름이 바뀐 뒤 재시도하면 같은 첨부를 못 찾아 두 벌이 된다.
+     */
+    private Optional<WikiImportResponses.AttachmentRegistered> matchAndRemember(long pageId, String filename,
+                                                                                String importKey, String sha256) {
+        Optional<Attachment> match = current(pageId, filename, importKey)
+                .filter(a -> sha256.equals(a.getChecksumSha256()));
+        if (match.isPresent() && importKey != null) {
+            Attachment a = match.get();
+            ImportOrigin origin = origins.findByKindAndImportKey(ImportOrigin.Kind.ATTACHMENT, importKey).orElse(null);
+            if (origin == null) {
+                origins.saveAndFlush(ImportOrigin.of(ImportOrigin.Kind.ATTACHMENT, importKey, a.getId()));
+            } else if (origin.getTargetId() != a.getId().longValue()) {
+                origin.retarget(a.getId());
+            }
+        }
+        return match.map(a -> registered(a.getId(), AttachmentService.Registration.UNCHANGED,
+                a.getSizeBytes(), a.getChecksumSha256()));
     }
 
     /**

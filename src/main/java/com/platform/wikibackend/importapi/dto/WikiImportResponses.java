@@ -193,7 +193,8 @@ public final class WikiImportResponses {
     }
 
     /** GET /spaces/{id}/imported-attachments — 대조용 키셋(원장에 키가 있는 확정 첨부, 첨부 id 오름차순). */
-    public record ImportedAttachments(List<ImportedAttachmentItem> attachments, Long nextAfter) {
+    /** 다음 쪽은 after=nextAfter&afterOrigin=nextAfterOrigin(둘 다 null이면 마지막). 한 첨부에 키가 여럿이면 행도 여럿이다. */
+    public record ImportedAttachments(List<ImportedAttachmentItem> attachments, Long nextAfter, Long nextAfterOrigin) {
     }
 
     public record ImportedAttachmentItem(long attachmentId, long pageId, String importKey, String filename,

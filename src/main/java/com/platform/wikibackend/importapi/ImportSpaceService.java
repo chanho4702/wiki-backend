@@ -34,6 +34,8 @@ import java.util.concurrent.Executor;
 public class ImportSpaceService {
 
     static final int REINDEX_BATCH = 500;
+    static final int MAX_KEY = 30;
+    static final int MAX_NAME = 100;
 
     private final SpaceRepository spaces;
     private final PermissionClient permissions;
@@ -69,6 +71,12 @@ public class ImportSpaceService {
         String key = req.key() == null ? null : req.key().trim();
         if (key == null || key.isEmpty()) throw new IllegalArgumentException("key은(는) 필수입니다");
         if (req.name() == null || req.name().isBlank()) throw new IllegalArgumentException("name은(는) 필수입니다");
+        // space.key VARCHAR(30)·name VARCHAR(100) — 넘기면 저장이 실패해 경합으로 오인되고 500이 났다(Codex 61 P2). 엔진이
+        // 고쳐 보낼 수 있게 400으로 알린다. (형식 규칙 [a-z0-9-]는 공개 API에만 있다 — 이관은 원본 키를 그대로 쓴다.)
+        if (key.length() > MAX_KEY) throw new IllegalArgumentException("key는 " + MAX_KEY + "자 이하여야 합니다: " + key);
+        if (req.name().trim().length() > MAX_NAME) {
+            throw new IllegalArgumentException("name은 " + MAX_NAME + "자 이하여야 합니다");
+        }
         Space existing = spaces.findByKey(key).orElse(null);
         if (existing != null) {
             return new WikiImportResponses.SpaceWritten(existing.getId(), existing.getKey(), existing.getName(),
@@ -196,21 +204,27 @@ public class ImportSpaceService {
         });
     }
 
-    /** 대조용 키셋 — 스페이스의 확정 첨부 중 멱등 원장(import_origin)에 키가 있는 것. 첨부 id 오름차순. */
-    public WikiImportResponses.ImportedAttachments importedAttachments(long spaceId, Long after, Integer limit) {
+    /**
+     * 대조용 키셋 — 스페이스의 확정 첨부 중 멱등 원장(import_origin)에 키가 있는 것. 한 첨부에 키가 여럿일 수 있어(원장 행 =
+     * 결과 행) 커서는 (첨부 id, 원장 id) 쌍이다 — 첨부 id만 쓰면 같은 첨부의 행이 쪽 경계에 걸칠 때 뒤쪽이 빠졌다(Codex 61 P2).
+     */
+    public WikiImportResponses.ImportedAttachments importedAttachments(long spaceId, Long after, Long afterOrigin,
+                                                                       Integer limit) {
         int size = keysetLimit(limit);
         return readOnly.execute(status -> {
             requireSpace(spaceId);
             List<Object[]> rows = em.createQuery("""
-                            select a, o.importKey from Attachment a, ImportOrigin o
+                            select a, o.importKey, o.id from Attachment a, ImportOrigin o
                              where o.kind = :kind and o.targetId = a.id
-                               and a.lifecycleStatus = :confirmed and a.id > :after
+                               and a.lifecycleStatus = :confirmed
+                               and (a.id > :after or (a.id = :after and o.id > :afterOrigin))
                                and a.pageId in (select p.id from Page p where p.spaceId = :s)
-                             order by a.id
+                             order by a.id, o.id
                             """, Object[].class)
                     .setParameter("kind", ImportOrigin.Kind.ATTACHMENT)
                     .setParameter("confirmed", AttachmentLifecycleStatus.CONFIRMED)
                     .setParameter("s", spaceId).setParameter("after", after == null ? 0L : after)
+                    .setParameter("afterOrigin", afterOrigin == null ? 0L : afterOrigin)
                     .setMaxResults(size + 1).getResultList();
             boolean more = rows.size() > size;
             List<Object[]> page = more ? rows.subList(0, size) : rows;
@@ -219,8 +233,10 @@ public class ImportSpaceService {
                 return new WikiImportResponses.ImportedAttachmentItem(a.getId(), a.getPageId(), (String) r[1],
                         a.getFilename(), a.getSizeBytes(), a.getChecksumSha256());
             }).toList();
+            Object[] last = page.isEmpty() ? null : page.get(page.size() - 1);
             return new WikiImportResponses.ImportedAttachments(items,
-                    more ? ((Attachment) page.get(page.size() - 1)[0]).getId() : null);
+                    more ? ((Attachment) last[0]).getId() : null,
+                    more ? (Long) last[2] : null);
         });
     }
 

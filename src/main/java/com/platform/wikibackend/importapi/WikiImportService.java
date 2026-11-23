@@ -57,6 +57,9 @@ public class WikiImportService {
     static final int MAX_COMMENT_BATCH = 200;
     static final int MAX_REVISION_BATCH = 100;
     static final int MAX_EXISTS_BATCH = 500;
+    /** page_revision.change_note / edited_by_name 컬럼 길이 — 넘기면 저장이 실패한다. */
+    static final int MAX_CHANGE_NOTE = 500;
+    static final int MAX_EDITOR_NAME = 120;
 
     private final ImportedPageWriter writer;
     private final AttachmentService attachments;
@@ -66,6 +69,7 @@ public class WikiImportService {
     private final PageRestrictionService restrictions;
     private final PageRepository pages;
     private final PageLabelRepository labels;
+    private final com.platform.wikibackend.repository.PageRevisionRepository revisions;
     private final SpaceRepository spaces;
     private final AuditService audit;
     private final ImportAttachments importAttachments;
@@ -114,10 +118,11 @@ public class WikiImportService {
         if (slots > 0 && req.revisions() != null && !req.revisions().isEmpty()) {
             throw new IllegalArgumentException("historySlots와 revisions는 함께 보낼 수 없습니다");
         }
-        if (slots > settings.getRevisionKeepCount()) {
-            // 보관 정책이 다음 주기에 바로 잘라 낸다(S-51) — 옮기고 지워지는 이력은 처음부터 받지 않는다.
-            throw new IllegalArgumentException("historySlots는 리비전 보관 개수(" + settings.getRevisionKeepCount()
-                    + ") 이하여야 합니다");
+        if (slots > maxHistorySlots()) {
+            // 보관 정책이 다음 주기에 바로 잘라 낸다(S-51) — 옮기고 지워지는 이력은 처음부터 받지 않는다. 현재본 리비전도
+            // 보관 개수에 들어가므로 자리는 keep-count - 1까지다(Codex 61 P2: keep-count와 같으면 가장 오래된 판이 잘렸다).
+            throw new IllegalArgumentException("historySlots는 " + maxHistorySlots() + " 이하여야 합니다(리비전 보관 개수 "
+                    + settings.getRevisionKeepCount() + " - 현재본 1)");
         }
 
         Optional<WikiImportResponses.PageWritten> already = existingByKey(importKey);
@@ -440,6 +445,12 @@ public class WikiImportService {
         }
         for (WikiImportRequests.HistoryRevision item : items) {
             Integer position = item.position();
+            if (item.changeNote() != null && item.changeNote().length() > MAX_CHANGE_NOTE) {
+                throw new IllegalArgumentException("changeNote는 " + MAX_CHANGE_NOTE + "자 이하여야 합니다: position=" + position);
+            }
+            if (item.editorName() != null && item.editorName().length() > MAX_EDITOR_NAME) {
+                throw new IllegalArgumentException("editorName은 " + MAX_EDITOR_NAME + "자 이하여야 합니다: position=" + position);
+            }
             if (position == null || position < 1 || position > page.getImportHistorySlots()) {
                 throw new IllegalArgumentException("position은 1~" + page.getImportHistorySlots()
                         + "이어야 합니다: " + position);
@@ -453,13 +464,21 @@ public class WikiImportService {
                         new ImportedRevision(item.title(), text(item.content()), item.editorId(), item.editorName(),
                                 item.changeNote(), item.savedAt()));
             } catch (DataIntegrityViolationException race) {
-                created = false; // 같은 자리를 다른 요청이 방금 채웠다(page_id, version 유니크)
+                // 같은 자리를 다른 요청이 방금 채운 경우만 EXISTING이다. 자리가 비어 있으면 경합이 아니라 데이터 오류이므로
+                // 그대로 올린다 — 성공으로 보고하면 이력이 조용히 빠진다(Codex 61 P2).
+                if (revisions.findByPageIdAndVersion(pageId, item.position()).isEmpty()) throw race;
+                created = false;
             }
             results.add(new WikiImportResponses.RevisionResult(item.position(), created
                     ? WikiImportResponses.RevisionResult.CREATED
                     : WikiImportResponses.RevisionResult.EXISTING));
         }
         return new WikiImportResponses.RevisionBatchWritten(pageId, results);
+    }
+
+    /** 이력 자리 상한 — 현재본 리비전 1개를 뺀 보관 개수. storage-info의 revisionKeepCount에서 엔진도 같은 값을 계산한다. */
+    int maxHistorySlots() {
+        return Math.max(0, settings.getRevisionKeepCount() - 1);
     }
 
     // ── 배치 존재 확인 ──

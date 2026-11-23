@@ -80,6 +80,10 @@ public class ImportUploadSession {
     @Column(nullable = false, length = 16)
     private Status status;
 
+    /** complete 요청이 색인 보류(X-Import-Defer-Indexing)였는가 — 비동기 검증 스레드가 같은 값으로 등록한다. */
+    @Column(name = "defer_indexing", nullable = false)
+    private boolean deferIndexing;
+
     @Column(name = "attachment_id")
     private Long attachmentId;
 
@@ -154,7 +158,8 @@ public class ImportUploadSession {
         if (this.contentType == null) this.contentType = contentType;
     }
 
-    public void verifying(Instant now) {
+    public void verifying(Instant now, boolean deferIndexing) {
+        this.deferIndexing = deferIndexing;
         this.status = Status.VERIFYING;
         this.updatedAt = now;
     }

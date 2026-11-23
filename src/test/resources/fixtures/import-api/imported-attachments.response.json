@@ -9,5 +9,6 @@
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   ],
-  "nextAfter": null
+  "nextAfter": null,
+  "nextAfterOrigin": null
 }

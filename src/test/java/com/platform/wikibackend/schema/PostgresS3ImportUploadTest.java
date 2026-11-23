@@ -254,6 +254,33 @@ class PostgresS3ImportUploadTest extends PostgresTestSupport {
                 .hasMessageContaining("UPLOAD_GONE");
     }
 
+    /** presigned는 바이트가 위키를 지나지 않는다 — 형식은 완료 후 재읽기에서 판정해야 이미지가 인라인으로 보인다(Codex 61 P1). */
+    @Test
+    void presigned로_올린_PNG도_형식이_image_png로_등록된다() throws Exception {
+        long size = PART + 40;
+        byte[] content = new byte[(int) size];
+        new java.util.Random(7).nextBytes(content);
+        byte[] magic = {(byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+        System.arraycopy(magic, 0, content, 0, magic.length);
+        String sha = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(content));
+        var view = uploads.begin(ACTOR, null, new WikiImportRequests.BeginUpload(pageId, "그림.png", null, size, sha,
+                PART, null)).view();
+        assertThat(view.mode()).isEqualTo("presigned");
+        for (var target : view.targets()) {
+            int from = (int) ((target.partNumber() - 1) * PART);
+            int to = (int) Math.min(size, from + PART);
+            HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(target.url()))
+                    .PUT(HttpRequest.BodyPublishers.ofByteArray(content, from, to - from));
+            target.headers().forEach(request::header);
+            assertThat(http.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
+        }
+
+        var done = uploads.complete(view.uploadId(), null);
+
+        assertThat(jdbc.queryForObject("select content_type from attachment where id = ?", String.class,
+                done.view().attachment().attachmentId())).isEqualTo("image/png");
+    }
+
     private com.platform.wikibackend.attachment.MultipartTarget targetOf(String uploadId) {
         return jdbc.queryForObject("select storage_bucket, storage_key, storage_upload_id from import_upload_session where id = ?",
                 (rs, i) -> new com.platform.wikibackend.attachment.MultipartTarget(

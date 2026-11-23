@@ -217,6 +217,11 @@ public class ImportUploadService {
 
         MessageDigest partDigest = RunningDigests.newDigest();
         MessageDigest whole = digests.candidate(id, partNumber);
+        if (whole == null) {
+            // 차례가 아닌 파트(덮어쓰기·순서 뒤섞임)가 오면 이어 온 전체 지문은 더 이상 저장 내용과 같다고 보장할 수 없다 —
+            // 버려서 complete가 저장 객체를 다시 읽게 한다(Codex 61 P1: 덮어쓴 파트를 옛 지문으로 통과시키던 결함).
+            digests.forget(id);
+        }
         String detected = null;
         String etag;
         long counted;
@@ -296,7 +301,7 @@ public class ImportUploadService {
         boolean claimed = Boolean.TRUE.equals(tx.execute(status -> {
             ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
             if (!locked.isOpen()) return false;
-            locked.verifying(clock.instant());
+            locked.verifying(clock.instant(), com.platform.wikibackend.event.IndexingDeferral.active());
             return true;
         }));
         if (!claimed) {
@@ -399,6 +404,18 @@ public class ImportUploadService {
     void finish(String id, String knownSha) {
         ImportUploadSession s = require(id);
         if (s.getStatus() != ImportUploadSession.Status.VERIFYING) return;
+        // 색인 보류는 요청 스레드 지역 스위치다 — 검증 풀·정리 작업 스레드에서는 세션에 저장한 값으로 다시 건다(Codex 61 P2).
+        boolean enabledHere = s.isDeferIndexing() && !com.platform.wikibackend.event.IndexingDeferral.active();
+        if (enabledHere) com.platform.wikibackend.event.IndexingDeferral.enable();
+        try {
+            finishVerifying(s, knownSha);
+        } finally {
+            if (enabledHere) com.platform.wikibackend.event.IndexingDeferral.clear();
+        }
+    }
+
+    private void finishVerifying(ImportUploadSession s, String knownSha) {
+        String id = s.getId();
         StoredObject stored;
         try {
             stored = completeStorage(s);
@@ -412,6 +429,7 @@ public class ImportUploadService {
         }
         String actual;
         long size;
+        String detected = null;
         try {
             if (knownSha != null) {
                 actual = knownSha;
@@ -420,6 +438,7 @@ public class ImportUploadService {
                 Digest d = reread(stored);
                 actual = d.sha256();
                 size = d.size();
+                detected = d.contentType();
             }
         } catch (RuntimeException e) {
             log.error("이관 업로드 재검증 읽기 실패(재시도 대상으로 남김): session={}", id, e);
@@ -432,8 +451,11 @@ public class ImportUploadService {
         }
         WikiImportResponses.AttachmentRegistered registered;
         try {
-            registered = registrar.register(s.getActorId(), s.getPageId(), s.getFilename(),
-                    s.getContentType() == null ? "application/octet-stream" : s.getContentType(),
+            // 형식: proxy는 첫 파트에서 판정해 세션에 있다. presigned는 바이트가 위키를 지나지 않아 재읽기의 앞 16바이트로
+            // 판정한다(Codex 61 P1: 전부 octet-stream이 되어 이미지·PDF가 인라인 표시에서 거부되던 결함).
+            String contentType = s.getContentType() != null ? s.getContentType()
+                    : detected != null ? detected : "application/octet-stream";
+            registered = registrar.register(s.getActorId(), s.getPageId(), s.getFilename(), contentType,
                     s.getSizeBytes(), s.getSha256(), stored, s.getImportKey());
         } catch (NotFoundException pageGone) {
             storage.deleteNow(stored);
@@ -481,18 +503,20 @@ public class ImportUploadService {
         }
     }
 
-    private record Digest(String sha256, long size) {
+    private record Digest(String sha256, long size, String contentType) {
     }
 
     private Digest reread(StoredObject stored) {
         MessageDigest digest = RunningDigests.newDigest();
         Resource resource = storage.open(stored.backend(), stored.bucket(), stored.key(), stored.version());
         try (InputStream in = new DigestInputStream(resource.getInputStream(), digest)) {
+            byte[] header = in.readNBytes(16); // 형식 판정용 — 지문에는 DigestInputStream이 함께 넣는다
+            long size = header.length;
             byte[] buffer = new byte[64 * 1024];
-            long size = 0;
             int n;
             while ((n = in.read(buffer)) > 0) size += n;
-            return new Digest(HexFormat.of().formatHex(digest.digest()), size);
+            return new Digest(HexFormat.of().formatHex(digest.digest()), size,
+                    header.length == 0 ? null : AttachmentService.detectContentType(header));
         } catch (IOException e) {
             throw new UncheckedIOException("업로드 객체 재검증 읽기 실패", e);
         }

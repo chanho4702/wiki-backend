@@ -199,6 +199,21 @@ class S3AttachmentStorageIntegrationTest {
         }
     }
 
+    /** endpoint를 설정하지 않은 AWS S3도 presignOrigin이 나온다 — 엔진 SSRF 허용 목록용(Codex 61 P2). 네트워크 없이 서명만. */
+    @Test
+    void endpoint_없는_AWS_기본_설정도_서명_URL에서_origin을_얻는다() {
+        try (S3PartPresigner presigner = new S3PartPresigner(software.amazon.awssdk.services.s3.presigner.S3Presigner.builder()
+                .region(Region.AP_NORTHEAST_2)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
+                .build(), null)) {
+            assertThat(presigner.origin()).isNull();
+            PresignedPart part = presigner.presign(new MultipartTarget(StorageBackend.S3, "wiki-bucket", "k", "u"), 1, 10,
+                    java.time.Duration.ofMinutes(1));
+            assertThat(presigner.origin()).startsWith("https://").contains("amazonaws.com");
+            assertThat(part.url()).startsWith(presigner.origin() + "/");
+        }
+    }
+
     private static S3Client newClient(URI endpoint) {
         return S3Client.builder()
                 .endpointOverride(endpoint)

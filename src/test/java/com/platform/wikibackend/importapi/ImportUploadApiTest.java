@@ -78,6 +78,7 @@ class ImportUploadApiTest {
     @Autowired AttachmentRepository attachments;
     @Autowired AttachmentVersionRepository attachmentVersions;
     @Autowired ImportUploadService uploads;
+    @Autowired com.platform.wikibackend.event.RecordingEventPublisher events;
     @Value("${platform.wiki.files-dir}") String filesDir;
 
     MockMvc mvc;
@@ -454,6 +455,48 @@ class ImportUploadApiTest {
 
         assertThat(uploads.view(id).status()).isEqualTo("FAILED");
         assertThat(uploads.view(id).failure()).contains("UPLOAD_GONE");
+    }
+
+    /** 순서대로 받은 뒤 이미 받은 파트를 다른 내용으로 덮어쓰면, 이어 온 지문을 버리고 다시 읽어 불일치를 잡는다(Codex 61 P1). */
+    @Test
+    void 받은_파트를_다른_내용으로_덮어쓰면_옛_지문으로_통과하지_않고_422() throws Exception {
+        byte[] content = png(2 * PART + 31);
+        String id = begin(content, null, 201).path("uploadId").asText();
+        for (int n = 1; n <= 3; n++) putPart(id, n, slice(content, n)).andExpect(status().isOk());
+        byte[] altered = slice(content, 2);
+        altered[100] ^= 0x5a;
+        putPart(id, 2, altered).andExpect(status().isOk()); // 파트 지문은 새 내용과 맞다 — 전체 지문만 어긋난다
+
+        mvc.perform(internal(post(BASE + "/uploads/{id}/complete", id)))
+                .andExpect(status().isUnprocessableContent());
+        assertThat(uploads.view(id).status()).isEqualTo("FAILED");
+        assertThat(attachments.findAll()).isEmpty();
+    }
+
+    /** 64MiB 초과 비동기 검증도 complete 요청의 색인 보류를 이어받는다(Codex 61 P2). */
+    @Test
+    void 비동기_검증_스레드도_색인_보류를_지킨다() throws Exception {
+        long part = 16L * MIB;
+        long size = 5 * part;
+        long seed = 88;
+        String id = uploads.begin(ACTOR, null, new com.platform.wikibackend.importapi.dto.WikiImportRequests.BeginUpload(
+                pageId, "deferred.bin", null, size, SyntheticBytes.sha256(seed, 0, size), part, null)).view().uploadId();
+        for (int n : new int[]{2, 1, 3, 4, 5}) {
+            long offset = (n - 1) * part;
+            uploads.uploadPart(id, n, part, SyntheticBytes.sha256(seed, offset, part),
+                    SyntheticBytes.slice(seed, offset, part));
+        }
+        events.reset();
+
+        com.platform.wikibackend.event.IndexingDeferral.enable(); // complete 요청이 X-Import-Defer-Indexing: true였다
+        try {
+            assertThat(uploads.complete(id, null).async()).isTrue();
+        } finally {
+            com.platform.wikibackend.event.IndexingDeferral.clear();
+        }
+
+        assertThat(awaitTerminal(id).path("status").asText()).isEqualTo("COMPLETED");
+        assertThat(events.events).as("검증 스레드에서도 첨부 색인 이벤트를 보류한다").isEmpty();
     }
 
     // ── 도우미 ──

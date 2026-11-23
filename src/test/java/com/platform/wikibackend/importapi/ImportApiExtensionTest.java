@@ -140,7 +140,7 @@ class ImportApiExtensionTest {
 
         ObjectNode tooMany = fixture("create-page-history-slots.request.json");
         tooMany.put("spaceId", spaceId);
-        tooMany.put("historySlots", 6); // 테스트 keep-count = 5
+        tooMany.put("historySlots", 5); // 테스트 keep-count = 5 → 현재본 1을 빼고 4까지(Codex 61 P2)
         mvc.perform(internal(post(BASE + "/pages")).contentType(MediaType.APPLICATION_JSON).content(tooMany.toString()))
                 .andExpect(status().isBadRequest());
     }
@@ -540,6 +540,65 @@ class ImportApiExtensionTest {
         body.putArray("importKeys").add("규칙 이전의 키");
         JsonNode result = postJson("/pages:exists", body);
         assertThat(result.path("byImportKey").size()).isZero();
+    }
+
+    // ── Codex 61 후속 ──
+
+    @Test
+    void 이력_자리는_보관_개수_빼기_1까지_받는다() throws Exception {
+        assertThat(createWithSlots(4, "slots-4")).isPositive(); // keep-count 5 - 현재본 1
+    }
+
+    @Test
+    void 이력_청크의_데이터_오류는_EXISTING으로_삼키지_않고_400() throws Exception {
+        long pageId = createWithSlots(2, "slot-bad-note");
+        ObjectNode body = fixture("revisions-batch.request.json");
+        ((ObjectNode) body.withArray("revisions").get(0)).put("changeNote", "n".repeat(501));
+        mvc.perform(internal(post(BASE + "/pages/{id}/revisions:batch", pageId))
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isBadRequest());
+        assertThat(revisions.findByPageIdAndVersion(pageId, 1)).isEmpty();
+    }
+
+    @Test
+    void 같은_내용_사전_확인으로_끝나도_키_원장을_남기고_키가_여럿인_첨부도_대조_키셋이_빠짐없이_넘긴다() throws Exception {
+        long pageId = createWithSlots(0);
+        byte[] content = "same".getBytes(StandardCharsets.UTF_8);
+        raw(pageId, content, "s.txt", "origin-k1").andExpect(status().isOk());
+        JsonNode unchanged = body(raw(pageId, content, "s.txt", "origin-k2").andExpect(status().isOk()));
+        assertThat(unchanged.path("outcome").asText()).isEqualTo("UNCHANGED");
+        assertThat(jdbc.queryForObject("select count(*) from import_origin where kind = 'ATTACHMENT'", Long.class))
+                .isEqualTo(2);
+
+        JsonNode first = getJson("/spaces/" + spaceId + "/imported-attachments?limit=1");
+        assertThat(first.path("attachments")).hasSize(1);
+        JsonNode second = getJson("/spaces/" + spaceId + "/imported-attachments?limit=1&after="
+                + first.path("nextAfter").asLong() + "&afterOrigin=" + first.path("nextAfterOrigin").asLong());
+        assertThat(second.path("attachments")).hasSize(1);
+        assertThat(second.path("nextAfter").isNull()).isTrue();
+        assertThat(List.of(first.path("attachments").get(0).path("importKey").asText(),
+                second.path("attachments").get(0).path("importKey").asText()))
+                .containsExactly("origin-k1", "origin-k2");
+    }
+
+    @Test
+    void 이관_스페이스의_key_30자_name_100자를_넘으면_400() throws Exception {
+        ObjectNode longKey = fixture("create-space.request.json");
+        longKey.put("key", "K".repeat(31));
+        mvc.perform(internal(post(BASE + "/spaces")).contentType(MediaType.APPLICATION_JSON).content(longKey.toString()))
+                .andExpect(status().isBadRequest());
+        ObjectNode longName = fixture("create-space.request.json");
+        longName.put("name", "이".repeat(101));
+        mvc.perform(internal(post(BASE + "/spaces")).contentType(MediaType.APPLICATION_JSON).content(longName.toString()))
+                .andExpect(status().isBadRequest());
+        assertThat(spaces.findAll()).extracting(Space::getKey).containsExactly("EXT");
+    }
+
+    private ResultActions raw(long pageId, byte[] content, String filename, String key) throws Exception {
+        return mvc.perform(internal(put(BASE + "/pages/{id}/attachments/raw", pageId))
+                .header(InternalApi.IMPORT_KEY_HEADER, key)
+                .header("X-Content-Sha256", sha256(content)).header("X-Filename", filename)
+                .contentType(MediaType.APPLICATION_OCTET_STREAM).content(content));
     }
 
     // ── 도우미 ──

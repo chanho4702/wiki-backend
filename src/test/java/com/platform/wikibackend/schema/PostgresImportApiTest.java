@@ -137,7 +137,7 @@ class PostgresImportApiTest extends PostgresTestSupport {
 
         assertThat(importSpaces.importedPages(spaceId, null, null).pages())
                 .extracting(WikiImportResponses.ImportedPageItem::importKey).contains(key);
-        assertThat(importSpaces.importedAttachments(spaceId, null, null).attachments())
+        assertThat(importSpaces.importedAttachments(spaceId, null, null, null).attachments())
                 .extracting(WikiImportResponses.ImportedAttachmentItem::importKey).containsExactly(key + ":att");
 
         assertThat(trash.trashImported(ACTOR, id, key, false).outcome()).isEqualTo("TRASHED");

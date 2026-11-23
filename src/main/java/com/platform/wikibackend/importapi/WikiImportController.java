@@ -262,8 +262,9 @@ public class WikiImportController {
     public WikiImportResponses.ImportedAttachments importedAttachments(
             @PathVariable long spaceId,
             @RequestParam(name = "after", required = false) Long after,
+            @RequestParam(name = "afterOrigin", required = false) Long afterOrigin,
             @RequestParam(name = "limit", required = false) Integer limit) {
-        return spacesService.importedAttachments(spaceId, after, limit);
+        return spacesService.importedAttachments(spaceId, after, afterOrigin, limit);
     }
 
     @GetMapping("/spaces/{spaceId}/stats")

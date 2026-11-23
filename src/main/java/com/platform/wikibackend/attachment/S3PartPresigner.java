@@ -46,6 +46,9 @@ public class S3PartPresigner implements AutoCloseable {
             if (name.equals("host") || name.equals("content-length")) continue;
             headers.put(h.getKey(), String.join(",", h.getValue()));
         }
+        if (endpoint == null) {
+            lastOrigin = originOf(URI.create(presigned.url().toString())); // AWS 기본 endpoint — 실제 서명 URL에서 얻는다
+        }
         return new PresignedPart(presigned.url().toString(), headers, presigned.expiration());
     }
 
@@ -54,10 +57,19 @@ public class S3PartPresigner implements AutoCloseable {
         presigner.close();
     }
 
-    /** 엔진이 SSRF 허용 목록에 넣을 origin(scheme://host[:port]) — 좌표(버킷·키)는 싣지 않는다. */
+    /**
+     * 엔진이 SSRF 허용 목록에 넣을 origin(scheme://host[:port]). endpoint를 설정하지 않은 AWS S3면 SDK가 정한 서명 URL에서
+     * 얻는다(가상 호스트 방식이면 호스트에 버킷 이름이 들어간다 — 허용 목록에 필요한 최소 정보). 아직 서명한 적이 없으면 null
+     * (storage-info는 판정 프로브가 먼저 서명하므로 presigned면 값이 있다 — Codex 61 P2).
+     */
     public String origin() {
-        if (endpoint == null) return null;
-        int port = endpoint.getPort();
-        return endpoint.getScheme() + "://" + endpoint.getHost() + (port > 0 ? ":" + port : "");
+        return endpoint != null ? originOf(endpoint) : lastOrigin;
+    }
+
+    private volatile String lastOrigin;
+
+    private static String originOf(URI uri) {
+        int port = uri.getPort();
+        return uri.getScheme() + "://" + uri.getHost() + (port > 0 ? ":" + port : "");
     }
 }
