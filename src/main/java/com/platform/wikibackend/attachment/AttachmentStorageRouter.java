@@ -66,6 +66,31 @@ public class AttachmentStorageRouter {
         require(target.backend()).abortMultipart(target);
     }
 
+    /**
+     * 커밋 뒤 미완료 멀티파트를 버리고 같은 좌표의 완성 객체(있으면)도 지운다 — 문서 영구 삭제가 열린 이관 업로드 세션을
+     * 함께 지울 때 쓴다(Codex 69 P2). 롤백되면 세션 행이 살아 있으니 아무것도 하지 않는다. 실패는 WARN(수명주기 규칙이 치운다).
+     */
+    public void abortAfterCommit(MultipartTarget target) {
+        Runnable cleanup = () -> {
+            try {
+                require(target.backend()).abortMultipart(target);
+            } catch (RuntimeException e) {
+                log.warn("미완료 멀티파트 중단 실패: backend={}, key={}", target.backend(), target.key(), e);
+            }
+            deleteQuietly(target.backend(), target.bucket(), target.key(), null);
+        };
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            cleanup.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                cleanup.run();
+            }
+        });
+    }
+
     /** 확정 전 실패 정리용 — 지우지 못해도 요청은 막지 않는다(고아 객체 WARN). */
     public void deleteNow(StoredObject object) {
         deleteQuietly(object.backend(), object.bucket(), object.key(), object.version());

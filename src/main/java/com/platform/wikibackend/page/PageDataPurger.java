@@ -3,6 +3,7 @@ package com.platform.wikibackend.page;
 import com.platform.wikibackend.attachment.AttachmentStorageRouter;
 import com.platform.wikibackend.attachment.StorageBackend;
 import com.platform.wikibackend.domain.CollaborationDraftMetadata;
+import com.platform.wikibackend.importapi.upload.ImportUploadSession;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
@@ -64,6 +65,28 @@ public class PageDataPurger {
         for (Object[] o : objects) {
             storage.deleteAfterCommit((StorageBackend) o[0], (String) o[1], (String) o[2], (String) o[3]);
         }
+
+        // 1-1) 열린 이관 업로드 세션 — 행이 사라지면 저장소 좌표도 함께 사라져 정리 작업이 찾지 못한다(Codex 69 P2).
+        // 미완료 멀티파트(로컬 .uploads 파일·S3 파트)와, 검증 중이면 이미 완성된 객체까지 커밋 뒤에 치운다.
+        // 끝난 세션(COMPLETED는 첨부 행이, FAILED·ABORTED는 이미 정리)은 행만 지운다.
+        List<ImportUploadSession> live = em.createQuery("""
+                select s from ImportUploadSession s
+                where s.pageId in :ids and s.status in :live""", ImportUploadSession.class)
+                .setParameter("ids", ids)
+                .setParameter("live", List.of(ImportUploadSession.Status.OPEN, ImportUploadSession.Status.VERIFYING))
+                .getResultList();
+        for (ImportUploadSession session : live) {
+            storage.abortAfterCommit(session.target());
+        }
+        em.createQuery("""
+                delete from ImportUploadPartLock l
+                where l.id.sessionId in (select s.id from ImportUploadSession s where s.pageId in :ids)""")
+                .setParameter("ids", ids).executeUpdate();
+        em.createQuery("""
+                delete from ImportUploadPart p
+                where p.id.sessionId in (select s.id from ImportUploadSession s where s.pageId in :ids)""")
+                .setParameter("ids", ids).executeUpdate();
+        bulk("delete from ImportUploadSession s where s.pageId in :ids", ids);
 
         // 2) 행 — FK가 없는 것(리액션·버전·공동 편집)부터, 부모 행이 사라지기 전에.
         bulk("""

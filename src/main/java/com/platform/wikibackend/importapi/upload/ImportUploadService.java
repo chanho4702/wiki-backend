@@ -67,6 +67,7 @@ public class ImportUploadService {
 
     private final ImportUploadSessionRepository sessions;
     private final ImportUploadPartRepository parts;
+    private final ImportUploadPartLockRepository partLocks;
     private final PageRepository pages;
     private final AttachmentStorageRouter storage;
     private final ImportAttachments registrar;
@@ -82,6 +83,7 @@ public class ImportUploadService {
     private final Set<String> verifyingHere = ConcurrentHashMap.newKeySet();
 
     public ImportUploadService(ImportUploadSessionRepository sessions, ImportUploadPartRepository parts,
+                               ImportUploadPartLockRepository partLocks,
                                PageRepository pages, AttachmentStorageRouter storage, ImportAttachments registrar,
                                ImportSettings settings, RunningDigests digests,
                                com.platform.wikibackend.importapi.ImportMetrics metrics,
@@ -92,6 +94,7 @@ public class ImportUploadService {
                                PlatformTransactionManager transactions, Optional<Clock> clock) {
         this.sessions = sessions;
         this.parts = parts;
+        this.partLocks = partLocks;
         this.pages = pages;
         this.storage = storage;
         this.registrar = registrar;
@@ -162,6 +165,9 @@ public class ImportUploadService {
         } catch (DataIntegrityViolationException race) {
             // 같은 키로 다른 요청이 방금 열었다(부분 유니크 인덱스). 우리 저장소 업로드는 버리고 그쪽을 재개한다.
             abortQuietly(target);
+            // 키 없는 세션은 경합할 유니크 제약이 없다 — 다른 원인(문서가 그 사이 영구 삭제 등)이므로 그대로 올린다.
+            // 키 없이 "살아 있는 세션"을 찾으면 다른 문서의 아무 세션이나 돌려주게 된다(Codex 69 P2).
+            if (importKey == null) throw race;
             ImportUploadSession winner = sessions.findFirstByImportKeyAndStatusIn(importKey, LIVE)
                     .orElseThrow(() -> race);
             return new Begun(view(winner), false);
@@ -194,6 +200,7 @@ public class ImportUploadService {
         List<WikiImportResponses.PartTarget> targets = new ArrayList<>();
         if (!s.isOpen()) throw new ConflictException("열린 업로드가 아닙니다(상태 " + s.getStatus() + "): " + id);
         boolean forceProxy = mode != null && UploadModeResolver.PROXY.equalsIgnoreCase(mode.trim());
+        touchIfDue(s); // 새 파트 대상을 받아 가는 것 자체가 업로드가 살아 있다는 뜻이다
         for (Integer n : new TreeSet<>(numbers)) {
             requirePartNumber(s, n);
             targets.add(forceProxy ? proxyTarget(s.getId(), n) : target(s, n));
@@ -215,6 +222,22 @@ public class ImportUploadService {
         }
         String declared = sha256(partSha, "X-Part-Sha256");
 
+        // 같은 파트를 겹쳐 쓰지 않게 먼저 잡는다(Codex 69 P1) — 겹치면 로컬은 바이트가 섞이고, S3는 이긴 ETag와 기록이
+        // 어긋나며, 두 요청이 같은 이어 온 지문을 복제해 진 쪽 바이트의 지문을 믿게 된다.
+        String token = java.util.UUID.randomUUID().toString();
+        if (!acquirePart(id, partNumber, token)) {
+            throw new ConflictException("파트 " + partNumber + "을(를) 다른 요청이 쓰는 중입니다 — 잠시 후 다시 보내세요");
+        }
+        try {
+            return writePart(s, partNumber, expected, declared, body, token);
+        } finally {
+            releasePart(id, partNumber, token);
+        }
+    }
+
+    private WikiImportResponses.PartReceived writePart(ImportUploadSession s, int partNumber, long expected,
+                                                       String declared, InputStream body, String token) {
+        String id = s.getId();
         MessageDigest partDigest = RunningDigests.newDigest();
         MessageDigest whole = digests.candidate(id, partNumber);
         if (whole == null) {
@@ -264,10 +287,15 @@ public class ImportUploadService {
             }
             Instant now = clock.instant();
             ImportUploadPart.Key key = new ImportUploadPart.Key(id, partNumber);
+            // 펜싱: 쓰는 사이 잠금 기한이 지나 다른 요청이 가져갔으면 이 기록은 진 쪽이다 — 남기지 않는다.
+            if (partLocks.findById(key).filter(l -> l.getToken().equals(token)).isEmpty()) {
+                digests.forget(id);
+                throw new ConflictException("파트 " + partNumber + " 쓰기가 다른 요청과 겹쳐 무효가 됐습니다 — 다시 보내세요");
+            }
             parts.findById(key).ifPresentOrElse(
                     p -> p.overwrite(expected, actual, etag, now),
                     () -> parts.save(ImportUploadPart.of(id, partNumber, expected, actual, etag, now)));
-            if (contentType != null) locked.detectedContentType(contentType);
+            if (contentType != null) locked.detectedContentType(contentType); // 파트 1 덮어쓰기면 형식도 바뀐다
             locked.touch(now, now.plus(settings.getSessionTtl()));
             parts.flush();
             return parts.sumBytes(id);
@@ -402,26 +430,29 @@ public class ImportUploadService {
      * @param knownSha 스트리밍 중에 계산한 전체 지문. null이면 저장 객체를 다시 읽는다.
      */
     void finish(String id, String knownSha) {
+        // 검증 임차를 먼저 잡는다(Codex 69 P1) — verifyingHere는 이 노드 안에서만 겹침을 막는다. 여러 노드의 정리 작업이
+        // 같은 세션을 동시에 확정·등록하면, 진 쪽 등록 롤백이 이긴 쪽 객체를 지울 수 있었다.
+        String token = java.util.UUID.randomUUID().toString();
+        if (!claimVerification(id, token)) return;
         ImportUploadSession s = require(id);
-        if (s.getStatus() != ImportUploadSession.Status.VERIFYING) return;
         // 색인 보류는 요청 스레드 지역 스위치다 — 검증 풀·정리 작업 스레드에서는 세션에 저장한 값으로 다시 건다(Codex 61 P2).
         boolean enabledHere = s.isDeferIndexing() && !com.platform.wikibackend.event.IndexingDeferral.active();
         if (enabledHere) com.platform.wikibackend.event.IndexingDeferral.enable();
         try {
-            finishVerifying(s, knownSha);
+            finishVerifying(s, knownSha, token);
         } finally {
             if (enabledHere) com.platform.wikibackend.event.IndexingDeferral.clear();
         }
     }
 
-    private void finishVerifying(ImportUploadSession s, String knownSha) {
+    private void finishVerifying(ImportUploadSession s, String knownSha, String token) {
         String id = s.getId();
         StoredObject stored;
         try {
             stored = completeStorage(s);
         } catch (com.platform.wikibackend.attachment.MultipartGoneException e) {
             log.warn("이관 업로드가 저장소에서 사라졌습니다 — 세션 실패 처리: session={}", id, e);
-            markFailed(id, GONE_MESSAGE);
+            markFailedIfOwner(id, token, GONE_MESSAGE);
             return;
         } catch (RuntimeException e) {
             log.error("이관 업로드 저장소 확정 실패(재시도 대상으로 남김): session={}", id, e);
@@ -435,7 +466,7 @@ public class ImportUploadService {
                 actual = knownSha;
                 size = s.getSizeBytes();
             } else {
-                Digest d = reread(stored);
+                Digest d = reread(stored, () -> extendVerification(id, token));
                 actual = d.sha256();
                 size = d.size();
                 detected = d.contentType();
@@ -445,8 +476,10 @@ public class ImportUploadService {
             return;
         }
         if (size != s.getSizeBytes() || !actual.equals(s.getSha256())) {
-            storage.deleteNow(stored);
-            markFailed(id, "업로드한 파일의 sha256·크기가 선언과 다릅니다(새 세션으로 다시 보내세요)");
+            // 임차를 아직 쥐고 있을 때만 객체를 지운다 — 기한이 지나 다른 노드가 가져갔으면 그쪽이 판단한다.
+            if (markFailedIfOwner(id, token, "업로드한 파일의 sha256·크기가 선언과 다릅니다(새 세션으로 다시 보내세요)")) {
+                storage.deleteNow(stored);
+            }
             return;
         }
         WikiImportResponses.AttachmentRegistered registered;
@@ -455,16 +488,19 @@ public class ImportUploadService {
             // 판정한다(Codex 61 P1: 전부 octet-stream이 되어 이미지·PDF가 인라인 표시에서 거부되던 결함).
             String contentType = s.getContentType() != null ? s.getContentType()
                     : detected != null ? detected : "application/octet-stream";
+            // 세션 객체는 이 세션만의 것이지만, 등록 경합에서 진 트랜잭션이 롤백하며 지우면 안 된다(이긴 쪽이 같은 객체를
+            // 가리킬 수 있다) — ownsObject=false. 정리는 세션 상태(FAILED·정리 작업)가 맡는다.
             registered = registrar.register(s.getActorId(), s.getPageId(), s.getFilename(), contentType,
-                    s.getSizeBytes(), s.getSha256(), stored, s.getImportKey());
+                    s.getSizeBytes(), s.getSha256(), stored, s.getImportKey(), false);
         } catch (NotFoundException pageGone) {
-            storage.deleteNow(stored);
-            markFailed(id, "대상 페이지가 없습니다: " + s.getPageId());
+            if (markFailedIfOwner(id, token, "대상 페이지가 없습니다: " + s.getPageId())) {
+                storage.deleteNow(stored);
+            }
             return;
         }
         tx.executeWithoutResult(status -> {
             ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
-            if (locked.getStatus() == ImportUploadSession.Status.VERIFYING) {
+            if (locked.getStatus() == ImportUploadSession.Status.VERIFYING && locked.ownsVerification(token)) {
                 locked.completed(registered.attachmentId(), registered.outcome(), clock.instant());
                 parts.deleteBySession(id); // 끝난 세션의 파트 행은 쓸모가 없다 — 표를 작게 둔다
             }
@@ -506,7 +542,11 @@ public class ImportUploadService {
     private record Digest(String sha256, long size, String contentType) {
     }
 
-    private Digest reread(StoredObject stored) {
+    /** 재읽기 중 임차 연장 간격 — 임차(30분)보다 충분히 짧게. */
+    static final java.time.Duration VERIFY_LEASE = java.time.Duration.ofMinutes(30);
+    static final long HEARTBEAT_NANOS = java.time.Duration.ofSeconds(30).toNanos();
+
+    private Digest reread(StoredObject stored, Runnable heartbeat) {
         MessageDigest digest = RunningDigests.newDigest();
         Resource resource = storage.open(stored.backend(), stored.bucket(), stored.key(), stored.version());
         try (InputStream in = new DigestInputStream(resource.getInputStream(), digest)) {
@@ -514,7 +554,14 @@ public class ImportUploadService {
             long size = header.length;
             byte[] buffer = new byte[64 * 1024];
             int n;
-            while ((n = in.read(buffer)) > 0) size += n;
+            long last = System.nanoTime();
+            while ((n = in.read(buffer)) > 0) {
+                size += n;
+                if (System.nanoTime() - last > HEARTBEAT_NANOS) { // 수십 GB 재읽기 동안 임차가 만료되지 않게
+                    heartbeat.run();
+                    last = System.nanoTime();
+                }
+            }
             return new Digest(HexFormat.of().formatHex(digest.digest()), size,
                     header.length == 0 ? null : AttachmentService.detectContentType(header));
         } catch (IOException e) {
@@ -595,6 +642,35 @@ public class ImportUploadService {
 
     // ── 내부 ──
 
+    /** 파트 쓰기 잠금 기한 — 512MiB 파트도 넉넉히 들어가게. 쓰던 노드가 죽으면 이 시간 뒤 다른 요청이 가져간다. */
+    static final java.time.Duration PART_LOCK = java.time.Duration.ofMinutes(15);
+
+    private boolean acquirePart(String id, int partNumber, String token) {
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            // 세션 행 잠금으로 같은 세션의 잠금 획득을 줄 세운다(짧은 트랜잭션 — 바이트 전송은 이 밖에서).
+            sessions.findByIdForUpdate(id).orElseThrow(() -> new NotFoundException("업로드 세션 없음: " + id));
+            Instant now = clock.instant();
+            ImportUploadPart.Key key = new ImportUploadPart.Key(id, partNumber);
+            ImportUploadPartLock lock = partLocks.findById(key).orElse(null);
+            if (lock != null && lock.heldByOtherAt(token, now)) return false;
+            if (lock == null) {
+                partLocks.save(ImportUploadPartLock.of(id, partNumber, token, now.plus(PART_LOCK)));
+            } else {
+                lock.take(token, now.plus(PART_LOCK));
+            }
+            partLocks.flush();
+            return true;
+        }));
+    }
+
+    private void releasePart(String id, int partNumber, String token) {
+        try {
+            tx.executeWithoutResult(status -> partLocks.release(id, partNumber, token));
+        } catch (RuntimeException e) {
+            log.warn("파트 잠금 해제 실패(기한이 지나면 풀린다): session={}, part={}", id, partNumber, e);
+        }
+    }
+
     /**
      * 저장소가 미완료 업로드를 먼저 지웠을 때의 세션 실패 문구(MinIO stale_uploads_expiry·수명주기 규칙이 위키 TTL보다 짧은
      * 경우). 엔진은 409 또는 status FAILED + 이 문구를 보고 같은 X-Import-Key로 새 세션을 연다(옛 세션은 이미 끝났다).
@@ -617,6 +693,47 @@ public class ImportUploadService {
         markGone(id);
         if (cause != null) log.warn("이관 업로드가 저장소에서 사라졌습니다: session={}", id, cause);
         return new ConflictException(GONE_MESSAGE);
+    }
+
+    /**
+     * presigned 세션의 활동 연장(Codex 69 P2) — 파트 PUT이 위키를 지나지 않아 proxy처럼 파트마다 touch할 수 없다. 저장소에
+     * 파트가 보이거나 엔진이 대상을 다시 받아 갈 때 TTL을 늘린다. 매 조회마다 쓰지 않게 5분 이상 줄었을 때만 쓴다.
+     */
+    private void touchIfDue(ImportUploadSession s) {
+        Instant now = clock.instant();
+        Instant renewed = now.plus(settings.getSessionTtl());
+        if (!s.isOpen() || s.getExpiresAt().isAfter(renewed.minus(java.time.Duration.ofMinutes(5)))) return;
+        tx.executeWithoutResult(status -> sessions.findByIdForUpdate(s.getId())
+                .filter(ImportUploadSession::isOpen)
+                .ifPresent(locked -> locked.touch(now, renewed)));
+        s.touch(now, renewed); // 이번 응답의 expiresAt도 새 값으로
+    }
+
+    private boolean claimVerification(String id, String token) {
+        return Boolean.TRUE.equals(tx.execute(status -> sessions.findByIdForUpdate(id)
+                .map(locked -> {
+                    Instant now = clock.instant();
+                    return locked.claimVerification(token, now, now.plus(VERIFY_LEASE));
+                })
+                .orElse(false)));
+    }
+
+    private void extendVerification(String id, String token) {
+        tx.executeWithoutResult(status -> sessions.findByIdForUpdate(id)
+                .ifPresent(locked -> locked.extendVerification(token, clock.instant().plus(VERIFY_LEASE))));
+    }
+
+    /** 임차를 쥔 채 VERIFYING일 때만 실패로 닫는다. @return 닫았으면 true */
+    private boolean markFailedIfOwner(String id, String token, String failure) {
+        return Boolean.TRUE.equals(tx.execute(status -> sessions.findByIdForUpdate(id)
+                .filter(locked -> locked.getStatus() == ImportUploadSession.Status.VERIFYING
+                        && locked.ownsVerification(token))
+                .map(locked -> {
+                    locked.failed(failure, clock.instant());
+                    parts.deleteBySession(id);
+                    return true;
+                })
+                .orElse(false)));
     }
 
     private void markFailed(String id, String failure) {
@@ -659,6 +776,7 @@ public class ImportUploadService {
                 markGone(s.getId());
                 return view(require(s.getId())); // FAILED로 보여 준다 — 엔진은 새 세션을 연다
             }
+            if (!stored.isEmpty()) touchIfDue(s); // presigned 파트는 위키를 지나지 않는다 — 진행이 보이면 TTL을 늘린다
             for (com.platform.wikibackend.attachment.UploadedPart p : stored) {
                 if (p.partNumber() > s.getPartCount() || p.sizeBytes() != s.lengthOf(p.partNumber())) continue;
                 receivedParts.add(p.partNumber());

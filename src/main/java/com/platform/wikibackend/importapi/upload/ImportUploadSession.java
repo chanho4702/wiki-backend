@@ -84,6 +84,12 @@ public class ImportUploadSession {
     @Column(name = "defer_indexing", nullable = false)
     private boolean deferIndexing;
 
+    @Column(name = "verify_owner", length = 36)
+    private String verifyOwner;
+
+    @Column(name = "verify_lease_until")
+    private Instant verifyLeaseUntil;
+
     @Column(name = "attachment_id")
     private Long attachmentId;
 
@@ -154,8 +160,31 @@ public class ImportUploadSession {
         this.expiresAt = expiresAt;
     }
 
+    /**
+     * 첫 파트에서 판정한 형식. 파트 1이 다시 오면(덮어쓰기) 저장소 내용도 바뀌었으므로 형식도 갈아 끼운다(Codex 69 P2).
+     */
     public void detectedContentType(String contentType) {
-        if (this.contentType == null) this.contentType = contentType;
+        this.contentType = contentType;
+    }
+
+    /**
+     * 검증 임차 획득 — VERIFYING이고 임차가 비었거나 만료됐으면 token이 갖는다. 여러 노드의 정리 작업이 같은 세션을
+     * 동시에 확정·등록하지 않게 한다(Codex 69 P1). 호출부가 행 잠금(findByIdForUpdate) 아래에서 부른다.
+     */
+    public boolean claimVerification(String token, Instant now, Instant until) {
+        if (status != Status.VERIFYING) return false;
+        if (verifyLeaseUntil != null && verifyLeaseUntil.isAfter(now) && !token.equals(verifyOwner)) return false;
+        this.verifyOwner = token;
+        this.verifyLeaseUntil = until;
+        return true;
+    }
+
+    public boolean ownsVerification(String token) {
+        return token.equals(verifyOwner);
+    }
+
+    public void extendVerification(String token, Instant until) {
+        if (token.equals(verifyOwner)) this.verifyLeaseUntil = until;
     }
 
     public void verifying(Instant now, boolean deferIndexing) {

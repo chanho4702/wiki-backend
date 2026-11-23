@@ -214,6 +214,22 @@ class S3AttachmentStorageIntegrationTest {
         }
     }
 
+    /** 사용자 endpoint + 가상 호스트 방식이면 서명 URL 호스트가 bucket.endpoint라 origin도 거기서 얻는다(Codex 69 P2). */
+    @Test
+    void 사용자_endpoint_가상_호스트_방식도_서명_URL에서_origin을_얻는다() {
+        URI custom = URI.create("http://storage.example.internal:9000");
+        try (S3PartPresigner presigner = new S3PartPresigner(software.amazon.awssdk.services.s3.presigner.S3Presigner.builder()
+                .endpointOverride(custom).region(Region.AP_NORTHEAST_2)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
+                .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(false).build())
+                .build(), custom)) {
+            PresignedPart part = presigner.presign(new MultipartTarget(StorageBackend.S3, "wiki-bucket", "k", "u"), 1, 10,
+                    java.time.Duration.ofMinutes(1));
+            assertThat(presigner.origin()).isEqualTo("http://wiki-bucket.storage.example.internal:9000");
+            assertThat(part.url()).startsWith(presigner.origin() + "/");
+        }
+    }
+
     private static S3Client newClient(URI endpoint) {
         return S3Client.builder()
                 .endpointOverride(endpoint)

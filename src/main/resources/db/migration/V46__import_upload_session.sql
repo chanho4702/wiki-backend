@@ -25,6 +25,9 @@ CREATE TABLE import_upload_session (
     status                VARCHAR(16)  NOT NULL
         CHECK (status IN ('OPEN', 'VERIFYING', 'COMPLETED', 'FAILED', 'ABORTED')),
     defer_indexing        BOOLEAN      NOT NULL DEFAULT FALSE, -- complete 요청의 색인 보류 — 비동기 검증 스레드가 이어받는다
+    -- 검증 임차(lease): 여러 위키 노드의 정리 작업이 같은 VERIFYING 세션을 동시에 검증·등록하지 않게(조건부 UPDATE로 획득).
+    verify_owner          VARCHAR(36),
+    verify_lease_until    TIMESTAMPTZ,
     attachment_id         BIGINT,                             -- COMPLETED 결과(FK 없음: 첨부가 지워져도 세션 이력은 남는다)
     outcome               VARCHAR(16),
     failure               VARCHAR(500),
@@ -47,6 +50,16 @@ CREATE TABLE import_upload_part (
     sha256       VARCHAR(64) NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
     etag         VARCHAR(255),                                -- S3 UploadPart ETag(로컬은 NULL)
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (session_id, part_number)
+);
+
+-- 파트 쓰기 잠금 — 같은 파트를 두 요청이 겹쳐 쓰지 않게(로컬은 바이트가 섞이고, S3는 이긴 ETag와 기록이 어긋난다).
+-- 저장소 쓰기 동안 DB 커넥션을 붙들지 않으려고 행 잠금 대신 짧은 트랜잭션으로 토큰을 잡고 기한(until)을 둔다.
+CREATE TABLE import_upload_part_lock (
+    session_id   VARCHAR(36) NOT NULL REFERENCES import_upload_session (id) ON DELETE CASCADE,
+    part_number  INT         NOT NULL,
+    token        VARCHAR(36) NOT NULL,
+    locked_until TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (session_id, part_number)
 );
 

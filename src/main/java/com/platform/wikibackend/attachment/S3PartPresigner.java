@@ -46,9 +46,9 @@ public class S3PartPresigner implements AutoCloseable {
             if (name.equals("host") || name.equals("content-length")) continue;
             headers.put(h.getKey(), String.join(",", h.getValue()));
         }
-        if (endpoint == null) {
-            lastOrigin = originOf(URI.create(presigned.url().toString())); // AWS 기본 endpoint — 실제 서명 URL에서 얻는다
-        }
+        // 실제 서명 URL의 origin을 기록한다 — AWS 기본 endpoint뿐 아니라, 사용자 endpoint + 가상 호스트 방식이면
+        // 호스트가 bucket.endpoint-host가 되어 설정한 endpoint와 다르다(Codex 69 P2).
+        lastOrigin = originOf(URI.create(presigned.url().toString()));
         return new PresignedPart(presigned.url().toString(), headers, presigned.expiration());
     }
 
@@ -63,7 +63,8 @@ public class S3PartPresigner implements AutoCloseable {
      * (storage-info는 판정 프로브가 먼저 서명하므로 presigned면 값이 있다 — Codex 61 P2).
      */
     public String origin() {
-        return endpoint != null ? originOf(endpoint) : lastOrigin;
+        if (lastOrigin != null) return lastOrigin;
+        return endpoint != null ? originOf(endpoint) : null;
     }
 
     private volatile String lastOrigin;

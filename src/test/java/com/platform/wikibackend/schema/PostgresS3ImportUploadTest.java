@@ -281,6 +281,24 @@ class PostgresS3ImportUploadTest extends PostgresTestSupport {
                 done.view().attachment().attachmentId())).isEqualTo("image/png");
     }
 
+    /** presigned 파트는 위키를 지나지 않는다 — 저장소에 파트가 보이면 TTL을 늘린다(Codex 69 P2). */
+    @Test
+    void presigned_세션도_파트가_보이면_만료를_늘린다() throws Exception {
+        long seed = 7000 + SEQ.get();
+        long size = PART + 5;
+        var view = uploads.begin(ACTOR, null, begin(size, seed, null)).view();
+        java.sql.Timestamp soon = java.sql.Timestamp.from(java.time.Instant.now().plusSeconds(60));
+        jdbc.update("update import_upload_session set expires_at = ? where id = ?", soon, view.uploadId());
+        putDirect(view.targets().get(0), seed, 1, size);
+
+        var polled = uploads.view(view.uploadId());
+
+        assertThat(polled.expiresAt()).isAfter(java.time.Instant.now().plus(java.time.Duration.ofHours(71)));
+        assertThat(jdbc.queryForObject("select expires_at from import_upload_session where id = ?",
+                java.sql.Timestamp.class, view.uploadId()).toInstant())
+                .isAfter(java.time.Instant.now().plus(java.time.Duration.ofHours(71)));
+    }
+
     private com.platform.wikibackend.attachment.MultipartTarget targetOf(String uploadId) {
         return jdbc.queryForObject("select storage_bucket, storage_key, storage_upload_id from import_upload_session where id = ?",
                 (rs, i) -> new com.platform.wikibackend.attachment.MultipartTarget(

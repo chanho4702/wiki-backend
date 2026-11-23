@@ -86,9 +86,20 @@ public class ImportAttachments {
     public WikiImportResponses.AttachmentRegistered register(long actorId, long pageId, String filename,
                                                              String contentType, long sizeBytes, String sha256,
                                                              StoredObject stored, String importKey) {
+        return register(actorId, pageId, filename, contentType, sizeBytes, sha256, stored, importKey, true);
+    }
+
+    /**
+     * @param ownsObject 롤백 시 객체를 지워도 되는가. raw·multipart는 이 요청이 막 올린 객체라 true, 업로드 세션은 같은 객체를
+     *                   다른 검증이 이미 등록했을 수 있어 false(Codex 69 P1 — 진 쪽 롤백이 이긴 쪽 객체를 지우던 위험).
+     */
+    public WikiImportResponses.AttachmentRegistered register(long actorId, long pageId, String filename,
+                                                             String contentType, long sizeBytes, String sha256,
+                                                             StoredObject stored, String importKey,
+                                                             boolean ownsObject) {
         try {
             return requiresNew.execute(status -> {
-                storage.deleteAfterRollback(stored);
+                if (ownsObject) storage.deleteAfterRollback(stored);
                 ImportOrigin origin = importKey == null ? null
                         : origins.findByKindAndImportKey(ImportOrigin.Kind.ATTACHMENT, importKey).orElse(null);
                 AttachmentService.Registration result = attachments.registerImported(actorId, pageId, filename,
