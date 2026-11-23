@@ -1,5 +1,6 @@
 {
   "content": "# 설계 문서\n\n![그림](/api/wiki/attachments/1/inline)",
   "bumpVersion": false,
-  "changeNote": null
+  "changeNote": null,
+  "expectedVersion": null
 }

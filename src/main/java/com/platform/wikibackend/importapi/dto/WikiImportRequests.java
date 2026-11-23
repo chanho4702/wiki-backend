@@ -88,7 +88,11 @@ public final class WikiImportRequests {
      * bumpVersion=false(기본)면 버전을 올리지 않고 현재 리비전 본문까지 함께 눌러 이력과
      * 현재를 일치시킨다(첨부 URL fixup). true면 changeNote를 단 새 리비전이 쌓인다(링크 정리).
      */
-    public record RewriteContent(String content, Boolean bumpVersion, String changeNote) {
+    /**
+     * expectedVersion(선택, WIKI-2): 엔진이 이 본문을 만들 때 본 문서 버전. 본문이 이미 같으면 버전과 무관하게 no-op(재전송 멱등)이고,
+     * 다르면서 현재 버전이 이 값과 다르면 409 — 그 사이 사람·공동 편집이 고친 본문을 덮지 않는다. 비우면 예전처럼 검사 없이 쓴다.
+     */
+    public record RewriteContent(String content, Boolean bumpVersion, String changeNote, Integer expectedVersion) {
     }
 
     /** PUT /pages/{id}/order — 형제 순번만. 본문이 그대로라 리비전도 색인 이벤트도 없다. */

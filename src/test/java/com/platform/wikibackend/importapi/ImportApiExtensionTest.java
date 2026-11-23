@@ -542,6 +542,51 @@ class ImportApiExtensionTest {
         assertThat(result.path("byImportKey").size()).isZero();
     }
 
+    // ── 링크 정리 재개 멱등·expectedVersion(BE1 64 #3) ──
+
+    @Test
+    void 같은_본문_재전송은_버전이_올라_있어도_no_op이고_다른_본문은_expectedVersion이_다르면_409() throws Exception {
+        long pageId = createWithSlots(0, "fixup-key");
+        int v1 = jdbc.queryForObject("select version from page where id = ?", Integer.class, pageId);
+        ObjectNode fixup = fixture("rewrite-content.request.json");
+        fixup.put("content", "링크 정리된 본문");
+        fixup.put("bumpVersion", true);
+        fixup.put("changeNote", "이관 링크 정리");
+        fixup.put("expectedVersion", v1);
+
+        JsonNode first = putJson("/pages/" + pageId + "/content", fixup);
+        assertThat(first.path("changed").asBoolean()).isTrue();
+        assertThat(first.path("version").asInt()).isEqualTo(v1 + 1);
+        long revisionsAfter = revisions.countByPageId(pageId);
+
+        // 엔진이 기록 전에 죽어 같은 요청을 다시 보냈다 — 버전은 이미 올라 있지만 같은 본문이면 아무것도 하지 않는다
+        JsonNode resend = putJson("/pages/" + pageId + "/content", fixup);
+        assertThat(resend.path("changed").asBoolean()).isFalse();
+        assertThat(resend.path("version").asInt()).isEqualTo(v1 + 1);
+        assertThat(revisions.countByPageId(pageId)).isEqualTo(revisionsAfter);
+
+        // 그 사이 사람이 고쳤다면(버전이 다르고 본문도 다르면) 덮지 않는다
+        ObjectNode stale = fixup.deepCopy();
+        stale.put("content", "엔진이 만든 다른 본문");
+        stale.put("expectedVersion", v1);
+        JsonNode error = body(mvc.perform(internal(put(BASE + "/pages/{id}/content", pageId))
+                        .contentType(MediaType.APPLICATION_JSON).content(stale.toString()))
+                .andExpect(status().isConflict()));
+        assertThat(error.path("error").asText()).contains("먼저 수정");
+        assertThat(jdbc.queryForObject("select content from page where id = ?", String.class, pageId))
+                .isEqualTo("링크 정리된 본문");
+
+        // expectedVersion을 비우면 예전처럼 검사 없이 쓴다(구버전 엔진 호환)
+        stale.putNull("expectedVersion");
+        assertThat(putJson("/pages/" + pageId + "/content", stale).path("changed").asBoolean()).isTrue();
+    }
+
+    private JsonNode putJson(String path, JsonNode body) throws Exception {
+        return body(mvc.perform(internal(put(BASE + path))
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isOk()));
+    }
+
     // ── Codex 61 후속 ──
 
     @Test

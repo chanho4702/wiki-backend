@@ -174,8 +174,8 @@ public class WikiImportService {
         String content = text(req.content());
         boolean bump = Boolean.TRUE.equals(req.bumpVersion());
         boolean changed = bump
-                ? writer.rewriteBodyAsRevision(pageId, content, actorId, req.changeNote())
-                : writer.rewriteBody(pageId, content);
+                ? writer.rewriteBodyAsRevision(pageId, content, actorId, req.changeNote(), req.expectedVersion())
+                : writer.rewriteBody(pageId, content, req.expectedVersion());
         Page page = requirePage(pageId);
         return new WikiImportResponses.ContentWritten(page.getId(), page.getVersion(), changed);
     }

@@ -1,5 +1,6 @@
 package com.platform.wikibackend.importapi;
 
+import com.platform.common.error.ConflictException;
 import com.platform.wikibackend.collaboration.CollaborationDraftReset;
 import com.platform.wikibackend.domain.Page;
 import com.platform.wikibackend.domain.PageLabel;
@@ -148,10 +149,17 @@ public class ImportedPageWriter {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public boolean rewriteBody(long pageId, String markdown) {
+        return rewriteBody(pageId, markdown, null);
+    }
+
+    /** expectedVersion: 같은 본문이면 무시(no-op), 다른 본문이면 현재 버전과 같아야 쓴다 — {@link #requireVersion}. */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean rewriteBody(long pageId, String markdown, Integer expectedVersion) {
         Page page = pages.findByIdForUpdate(pageId).orElseThrow(); // page → 공동 초안 잠금 순서
         if (page.getContent().equals(markdown)) {
             return false;
         }
+        requireVersion(page, expectedVersion);
         page.rewriteImportedContent(markdown);
         pages.flush();
         // 버전은 그대로지만 본문이 바뀐다. 옛 본문의 공동 초안을 두면 다음 게시가 정리된 URL을 되덮는다.
@@ -178,10 +186,19 @@ public class ImportedPageWriter {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public boolean rewriteBodyAsRevision(long pageId, String markdown, long editorId, String changeNote) {
+        return rewriteBodyAsRevision(pageId, markdown, editorId, changeNote, null);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean rewriteBodyAsRevision(long pageId, String markdown, long editorId, String changeNote,
+                                         Integer expectedVersion) {
         Page page = pages.findByIdForUpdate(pageId).orElseThrow(); // page → 공동 초안 잠금 순서
+        // 같은 본문이면 아무것도 하지 않는다(리비전·이벤트 없음) — 엔진이 기록을 남기기 전에 죽어 같은 본문을 다시 보내도
+        // 리비전이 두 번 쌓이지 않는다(계약 E-2.5, 링크 정리 재개 멱등). 버전 검사보다 먼저다: 재전송 시점엔 버전이 이미 올라 있다.
         if (page.getContent().equals(markdown)) {
             return false;
         }
+        requireVersion(page, expectedVersion);
         page.edit(page.getTitle(), markdown, editorId);
         collaborationReset.afterExternalWrite(page); // 링크 정리 pass도 새 버전이다(차단-1)
         pages.flush();
@@ -190,6 +207,17 @@ public class ImportedPageWriter {
         labelService.reindexLinks(page);
         events.afterCommit(WikiEvents.pageUpdated(editorId, page));
         return true;
+    }
+
+    /**
+     * 엔진이 본문을 만들 때 본 버전과 현재 버전이 다르면 그 사이 사람·공동 편집이 고친 것이다 — 덮지 않고 409(낙관적 락,
+     * 수동 expectedVersion 비교 규약). null이면 검사하지 않는다(구버전 엔진 호환).
+     */
+    private static void requireVersion(Page page, Integer expectedVersion) {
+        if (expectedVersion != null && !expectedVersion.equals(page.getVersion())) {
+            throw new ConflictException("다른 사용자가 먼저 수정했습니다 (현재 버전 "
+                    + page.getVersion() + ", 요청 " + expectedVersion + ")");
+        }
     }
 
     /**
