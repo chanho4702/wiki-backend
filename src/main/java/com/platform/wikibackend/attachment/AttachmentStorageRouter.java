@@ -71,13 +71,18 @@ public class AttachmentStorageRouter {
      * 함께 지울 때 쓴다(Codex 69 P2). 롤백되면 세션 행이 살아 있으니 아무것도 하지 않는다. 실패는 WARN(수명주기 규칙이 치운다).
      */
     public void abortAfterCommit(MultipartTarget target) {
+        abortAfterCommit(target, null);
+    }
+
+    /** completedVersion: 이미 확정된 객체의 버전(버전 관리 버킷) — 있으면 그 버전을 정확히 지운다(null이면 현재 객체 삭제). */
+    public void abortAfterCommit(MultipartTarget target, String completedVersion) {
         Runnable cleanup = () -> {
             try {
                 require(target.backend()).abortMultipart(target);
             } catch (RuntimeException e) {
                 log.warn("미완료 멀티파트 중단 실패: backend={}, key={}", target.backend(), target.key(), e);
             }
-            deleteQuietly(target.backend(), target.bucket(), target.key(), null);
+            deleteQuietly(target.backend(), target.bucket(), target.key(), completedVersion);
         };
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
             cleanup.run();

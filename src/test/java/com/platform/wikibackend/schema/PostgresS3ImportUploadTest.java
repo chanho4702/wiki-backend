@@ -87,6 +87,8 @@ class PostgresS3ImportUploadTest extends PostgresTestSupport {
     @Autowired UploadModeResolver modes;
     @Autowired AttachmentStorageRouter storage;
     @Autowired ObjectProvider<Clock> clock;
+    @Autowired com.platform.wikibackend.page.PageDataPurger purger;
+    @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
 
     final HttpClient http = HttpClient.newHttpClient();
     long pageId;
@@ -297,6 +299,68 @@ class PostgresS3ImportUploadTest extends PostgresTestSupport {
         assertThat(jdbc.queryForObject("select expires_at from import_upload_session where id = ?",
                 java.sql.Timestamp.class, view.uploadId()).toInstant())
                 .isAfter(java.time.Instant.now().plus(java.time.Duration.ofHours(71)));
+    }
+
+    /**
+     * 버전 관리 버킷: 확정이 준 버전을 세션에 남기고, 영구 삭제 정리가 그 버전을 정확히 지운다 — 버전 없이 지우면 삭제 마커만
+     * 생기고 데이터 버전이 남는다(Codex 71 P2).
+     */
+    @Test
+    void 버전_관리_버킷에서는_확정_버전을_기록하고_정리가_그_버전을_정확히_지운다() throws Exception {
+        try (software.amazon.awssdk.services.s3.S3Client s3 = software.amazon.awssdk.services.s3.S3Client.builder()
+                .endpointOverride(URI.create(endpoint())).region(Region.AP_NORTHEAST_2)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
+                .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build()).build()) {
+            versioning(s3, software.amazon.awssdk.services.s3.model.BucketVersioningStatus.ENABLED);
+            try {
+                long seed = 8000 + SEQ.get();
+                long size = PART + 21;
+                // ① 정상 완료 — 확정 버전이 세션에 남는다
+                var view = uploads.begin(ACTOR, null, begin(size, seed, "proxy")).view();
+                uploadProxy(view.uploadId(), seed, size);
+                uploads.complete(view.uploadId(), null);
+                assertThat(jdbc.queryForObject("select completed_version from import_upload_session where id = ?",
+                        String.class, view.uploadId())).isNotBlank();
+
+                // ② 확정까지 됐지만 등록 전(VERIFYING)인 세션의 문서를 영구 삭제 — 그 버전이 사라지고 마커도 남지 않는다
+                long seed2 = seed + 1;
+                var other = uploads.begin(ACTOR, null, begin(size, seed2, "proxy")).view();
+                uploadProxy(other.uploadId(), seed2, size);
+                var target = targetOf(other.uploadId());
+                var completed = storage.completeMultipart(target, jdbc.query(
+                        "select part_number, etag from import_upload_part where session_id = ? order by part_number",
+                        (rs, i) -> new com.platform.wikibackend.attachment.CompletedPart(rs.getInt(1), rs.getString(2)),
+                        other.uploadId()));
+                assertThat(completed.version()).isNotBlank();
+                jdbc.update("update import_upload_session set status = 'VERIFYING', completed_version = ? where id = ?",
+                        completed.version(), other.uploadId());
+
+                new org.springframework.transaction.support.TransactionTemplate(transactions).executeWithoutResult(st -> {
+                    purger.purgeDependents(List.of(pageId));
+                    jdbc.update("delete from page where id = ?", pageId);
+                });
+
+                var versions = s3.listObjectVersions(b -> b.bucket(BUCKET).prefix(target.key()));
+                assertThat(versions.versions()).as("데이터 버전이 지워졌다").isEmpty();
+                assertThat(versions.deleteMarkers()).as("삭제 마커가 아니라 정확한 버전 삭제").isEmpty();
+            } finally {
+                versioning(s3, software.amazon.awssdk.services.s3.model.BucketVersioningStatus.SUSPENDED);
+            }
+        }
+    }
+
+    private static void versioning(software.amazon.awssdk.services.s3.S3Client s3,
+                                   software.amazon.awssdk.services.s3.model.BucketVersioningStatus status) {
+        s3.putBucketVersioning(b -> b.bucket(BUCKET).versioningConfiguration(v -> v.status(status)));
+    }
+
+    private void uploadProxy(String uploadId, long seed, long size) {
+        for (int n = 1; n <= 2; n++) {
+            long offset = (n - 1) * PART;
+            long length = Math.min(PART, size - offset);
+            uploads.uploadPart(uploadId, n, length, SyntheticBytes.sha256(seed, offset, length),
+                    SyntheticBytes.slice(seed, offset, length));
+        }
     }
 
     private com.platform.wikibackend.attachment.MultipartTarget targetOf(String uploadId) {

@@ -71,12 +71,15 @@ public class ImportUploadService {
     private final PageRepository pages;
     private final AttachmentStorageRouter storage;
     private final ImportAttachments registrar;
+    private final com.platform.wikibackend.repository.AttachmentRepository attachmentRows;
     private final ImportSettings settings;
     private final RunningDigests digests;
     private final com.platform.wikibackend.importapi.ImportMetrics metrics;
     private final Executor verifier;
     private final UploadModeResolver modes;
     private final java.time.Duration presignTtl;
+    /** 파트 쓰기 잠금 연장 간격 — 기한(15분)보다 충분히 짧게. 테스트가 줄인다. */
+    java.time.Duration partLockRenew = java.time.Duration.ofSeconds(30);
     private final TransactionTemplate tx;
     private final Clock clock;
     /** 이 노드에서 지금 검증 중인 세션 — 정리 작업이 같은 세션을 겹쳐 돌리지 않게(다른 노드와 겹쳐도 결과는 같다). */
@@ -85,6 +88,7 @@ public class ImportUploadService {
     public ImportUploadService(ImportUploadSessionRepository sessions, ImportUploadPartRepository parts,
                                ImportUploadPartLockRepository partLocks,
                                PageRepository pages, AttachmentStorageRouter storage, ImportAttachments registrar,
+                               com.platform.wikibackend.repository.AttachmentRepository attachmentRows,
                                ImportSettings settings, RunningDigests digests,
                                com.platform.wikibackend.importapi.ImportMetrics metrics,
                                @org.springframework.beans.factory.annotation.Qualifier("importUploadVerifier")
@@ -98,6 +102,7 @@ public class ImportUploadService {
         this.pages = pages;
         this.storage = storage;
         this.registrar = registrar;
+        this.attachmentRows = attachmentRows;
         this.settings = settings;
         this.digests = digests;
         this.metrics = metrics;
@@ -257,11 +262,17 @@ public class ImportUploadService {
             }
             InputStream digesting = new DigestInputStream(source, partDigest);
             if (whole != null) digesting = new DigestInputStream(digesting, whole);
-            CountingInputStream in = new CountingInputStream(digesting);
+            // 잠금 연장은 저장소가 바이트를 당기는 사이사이에 한다(Codex 71 P2) — 잃으면 읽기를 끊어 저장소를 더 고치지 않는다.
+            LeaseRenewingInputStream leased = new LeaseRenewingInputStream(digesting,
+                    () -> renewPart(id, partNumber, token), partLockRenew);
+            CountingInputStream in = new CountingInputStream(leased);
             try {
                 etag = storage.uploadPart(s.target(), partNumber, s.offsetOf(partNumber), in, expected);
             } catch (com.platform.wikibackend.attachment.MultipartGoneException e) {
                 throw gone(id, e);
+            } catch (RuntimeException e) {
+                if (leased.lost()) throw lostPart(id, partNumber);
+                throw e;
             }
             counted = in.count();
             if (counted == expected && body.read() != -1) counted++;
@@ -289,8 +300,7 @@ public class ImportUploadService {
             ImportUploadPart.Key key = new ImportUploadPart.Key(id, partNumber);
             // 펜싱: 쓰는 사이 잠금 기한이 지나 다른 요청이 가져갔으면 이 기록은 진 쪽이다 — 남기지 않는다.
             if (partLocks.findById(key).filter(l -> l.getToken().equals(token)).isEmpty()) {
-                digests.forget(id);
-                throw new ConflictException("파트 " + partNumber + " 쓰기가 다른 요청과 겹쳐 무효가 됐습니다 — 다시 보내세요");
+                throw lostPart(id, partNumber);
             }
             parts.findById(key).ifPresentOrElse(
                     p -> p.overwrite(expected, actual, etag, now),
@@ -498,6 +508,11 @@ public class ImportUploadService {
             }
             return;
         }
+        // 같은 키로 다른 입구(raw·multipart·다른 세션)가 이겼고 그 첨부가 다른 객체를 가리키면, 이 세션의 완성 객체는 아무도
+        // 가리키지 않는다 — 지운다(Codex 71 P2). 같은 객체면(이 세션이 등록했거나 다른 검증이 같은 세션 객체를 등록) 남긴다.
+        attachmentRows.findById(registered.attachmentId())
+                .filter(a -> !stored.key().equals(a.getStorageKey()))
+                .ifPresent(a -> storage.deleteNow(stored));
         tx.executeWithoutResult(status -> {
             ImportUploadSession locked = sessions.findByIdForUpdate(id).orElseThrow();
             if (locked.getStatus() == ImportUploadSession.Status.VERIFYING && locked.ownsVerification(token)) {
@@ -520,9 +535,12 @@ public class ImportUploadService {
                             .map(p -> new CompletedPart(p.partNumber(), p.etag())).toList()
                     : parts.findBySession(s.getId()).stream()
                             .map(p -> new CompletedPart(p.partNumber(), p.getEtag())).toList();
-            return storage.completeMultipart(target, completed);
+            StoredObject done = storage.completeMultipart(target, completed);
+            if (done.version() != null) recordCompletedVersion(s.getId(), done.version());
+            return done;
         } catch (RuntimeException e) {
-            StoredObject guess = new StoredObject(target.backend(), target.bucket(), target.key(), null);
+            // 이미 확정된 뒤 다시 불린 경우 — 버전 관리 버킷이면 앞선 확정에서 기록한 버전을 쓴다(정확한 버전을 지우기 위해).
+            StoredObject guess = new StoredObject(target.backend(), target.bucket(), target.key(), s.getCompletedVersion());
             if (readable(guess)) return guess;
             throw e;
         }
@@ -661,6 +679,30 @@ public class ImportUploadService {
             partLocks.flush();
             return true;
         }));
+    }
+
+    /**
+     * multipart 확정이 돌려준 객체 버전을 남긴다(Codex 71 P2) — 버전 관리 버킷에서 버전 없이 지우면 삭제 마커만 생기고 데이터
+     * 버전은 남는다. 정리(실패·영구 삭제)가 이 버전을 정확히 지운다. 버전 관리가 꺼져 있으면 null이라 기록하지 않는다.
+     */
+    private void recordCompletedVersion(String id, String version) {
+        tx.executeWithoutResult(status -> sessions.findByIdForUpdate(id).ifPresent(l -> l.completedVersion(version)));
+    }
+
+    /** 잠금 연장 — 아직 내 토큰이면 기한을 늘린다. @return 내 잠금이면 true */
+    private boolean renewPart(String id, int partNumber, String token) {
+        return Boolean.TRUE.equals(tx.execute(status -> partLocks.findById(new ImportUploadPart.Key(id, partNumber))
+                .filter(l -> l.getToken().equals(token))
+                .map(l -> {
+                    l.take(token, clock.instant().plus(PART_LOCK));
+                    return true;
+                })
+                .orElse(false)));
+    }
+
+    private ConflictException lostPart(String id, int partNumber) {
+        digests.forget(id);
+        return new ConflictException("파트 " + partNumber + " 쓰기가 다른 요청과 겹쳐 무효가 됐습니다 — 다시 보내세요");
     }
 
     private void releasePart(String id, int partNumber, String token) {

@@ -76,7 +76,7 @@ public class PageDataPurger {
                 .setParameter("live", List.of(ImportUploadSession.Status.OPEN, ImportUploadSession.Status.VERIFYING))
                 .getResultList();
         for (ImportUploadSession session : live) {
-            storage.abortAfterCommit(session.target());
+            storage.abortAfterCommit(session.target(), session.getCompletedVersion());
         }
         em.createQuery("""
                 delete from ImportUploadPartLock l

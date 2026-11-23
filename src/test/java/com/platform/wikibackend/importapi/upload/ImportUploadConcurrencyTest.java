@@ -54,6 +54,7 @@ class ImportUploadConcurrencyTest {
     @Autowired AttachmentRepository attachments;
     @Autowired AttachmentVersionRepository attachmentVersions;
     @Autowired PageDataPurger purger;
+    @Autowired com.platform.wikibackend.importapi.WikiImportService imports;
     @Autowired PlatformTransactionManager transactions;
     @Value("${platform.wiki.files-dir}") String filesDir;
 
@@ -163,6 +164,63 @@ class ImportUploadConcurrencyTest {
         assertThat(done.view().status()).isEqualTo("COMPLETED");
         assertThat(attachments.findById(done.view().attachment().attachmentId()).orElseThrow().getContentType())
                 .isEqualTo("image/jpeg");
+    }
+
+    /** 쓰는 도중 잠금을 다른 요청이 가져가면 연장이 실패해 읽기를 끊고 기록하지 않는다(Codex 71 P2). */
+    @Test
+    void 스트리밍_중_잠금을_잃으면_쓰기를_끊고_기록하지_않는다() {
+        long seed = 35;
+        long size = PART + 3;
+        String id = begin(seed, size);
+        java.time.Duration saved = uploads.partLockRenew;
+        uploads.partLockRenew = java.time.Duration.ZERO; // 읽을 때마다 연장 시도
+        try {
+            java.io.InputStream thief = new java.io.FilterInputStream(SyntheticBytes.slice(seed, 0, PART)) {
+                boolean stolen;
+                @Override
+                public int read(byte[] b, int off, int len) throws java.io.IOException {
+                    if (!stolen) { // 첫 읽기 도중 다른 요청이 기한 지난 잠금을 가져갔다
+                        stolen = true;
+                        jdbc.update("update import_upload_part_lock set token = 'thief', locked_until = ? where session_id = ?",
+                                Timestamp.from(Instant.now().plusSeconds(600)), id);
+                    }
+                    return super.read(b, off, len);
+                }
+            };
+            assertThatThrownBy(() -> uploads.uploadPart(id, 1, PART, SyntheticBytes.sha256(seed, 0, PART), thief))
+                    .isInstanceOf(ConflictException.class).hasMessageContaining("겹쳐");
+            assertThat(uploads.view(id).receivedParts()).isEmpty();
+            assertThat(jdbc.queryForObject("select token from import_upload_part_lock where session_id = ?",
+                    String.class, id)).as("가져간 쪽 잠금은 건드리지 않는다").isEqualTo("thief");
+
+            jdbc.update("delete from import_upload_part_lock where session_id = ?", id);
+            put(id, seed, 1, size); // 연장이 매번 성공하는 정상 쓰기
+            assertThat(uploads.view(id).receivedParts()).containsExactly(1);
+        } finally {
+            uploads.partLockRenew = saved;
+        }
+    }
+
+    /** 같은 키로 raw가 먼저 등록돼 세션이 그 첨부로 끝나면, 세션의 완성 객체는 아무도 안 가리키므로 지운다(Codex 71 P2). */
+    @Test
+    void 같은_키로_다른_입구가_이기면_세션의_완성_객체를_지운다() throws Exception {
+        long seed = 36;
+        long size = PART + 7;
+        String key = "same-key-" + seed;
+        String id = uploads.begin(ACTOR, key, new WikiImportRequests.BeginUpload(pageId, "f.bin", null, size,
+                SyntheticBytes.sha256(seed, 0, size), PART, null)).view().uploadId();
+        put(id, seed, 1, size);
+        put(id, seed, 2, size);
+        String sessionKey = jdbc.queryForObject("select storage_key from import_upload_session where id = ?",
+                String.class, id);
+        long rawId = imports.registerRaw(ACTOR, pageId, "f.bin", SyntheticBytes.sha256(seed, 0, size), key, size,
+                SyntheticBytes.of(seed, size)).attachmentId();
+
+        var done = uploads.complete(id, null);
+
+        assertThat(done.view().attachment().attachmentId()).isEqualTo(rawId);
+        assertThat(attachments.findAll()).hasSize(1);
+        assertThat(Files.exists(Path.of(filesDir).resolve(sessionKey))).as("세션 객체는 남지 않는다").isFalse();
     }
 
     private String uploadAll(long seed, long size) {

@@ -90,6 +90,10 @@ public class ImportUploadSession {
     @Column(name = "verify_lease_until")
     private Instant verifyLeaseUntil;
 
+    /** multipart 확정이 돌려준 객체 버전(버전 관리 S3 버킷만) — 정리가 이 버전을 정확히 지운다. */
+    @Column(name = "completed_version", length = 255)
+    private String completedVersion;
+
     @Column(name = "attachment_id")
     private Long attachmentId;
 
@@ -177,6 +181,10 @@ public class ImportUploadSession {
         this.verifyOwner = token;
         this.verifyLeaseUntil = until;
         return true;
+    }
+
+    public void completedVersion(String version) {
+        this.completedVersion = version;
     }
 
     public boolean ownsVerification(String token) {

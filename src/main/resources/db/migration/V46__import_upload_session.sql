@@ -28,6 +28,7 @@ CREATE TABLE import_upload_session (
     -- 검증 임차(lease): 여러 위키 노드의 정리 작업이 같은 VERIFYING 세션을 동시에 검증·등록하지 않게(조건부 UPDATE로 획득).
     verify_owner          VARCHAR(36),
     verify_lease_until    TIMESTAMPTZ,
+    completed_version     VARCHAR(255),                       -- multipart 확정이 준 객체 버전(버전 관리 버킷) — 정리가 정확히 지운다
     attachment_id         BIGINT,                             -- COMPLETED 결과(FK 없음: 첨부가 지워져도 세션 이력은 남는다)
     outcome               VARCHAR(16),
     failure               VARCHAR(500),
