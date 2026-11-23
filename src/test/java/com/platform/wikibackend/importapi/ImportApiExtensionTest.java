@@ -484,6 +484,64 @@ class ImportApiExtensionTest {
         return postJson("/pages", body).path("pageId").asLong();
     }
 
+    // ── 멱등 키 형식(E-2.0: 출력 가능한 ASCII 0x21~0x7E, ≤200자) ──
+
+    @Test
+    void 쓰기_경로의_import_key는_비ASCII_공백_200자_초과면_400이고_아무것도_만들지_않는다() throws Exception {
+        ObjectNode korean = fixture("create-page-history-slots.request.json");
+        korean.put("spaceId", spaceId);
+        korean.put("importKey", "confluence-dc:wiki:att:설계도.png");
+        JsonNode error = body(mvc.perform(internal(post(BASE + "/pages"))
+                        .contentType(MediaType.APPLICATION_JSON).content(korean.toString()))
+                .andExpect(status().isBadRequest()));
+        assertThat(error.path("error").asText()).contains("ASCII");
+
+        ObjectNode tooLong = fixture("create-page-history-slots.request.json");
+        tooLong.put("spaceId", spaceId);
+        tooLong.put("importKey", "k".repeat(201));
+        mvc.perform(internal(post(BASE + "/pages")).contentType(MediaType.APPLICATION_JSON).content(tooLong.toString()))
+                .andExpect(status().isBadRequest());
+        assertThat(jdbc.queryForObject("select count(*) from page where space_id = ?", Long.class, spaceId)).isZero();
+
+        long pageId = createWithSlots(0, "k".repeat(200)); // 경계값 200자는 받는다
+        byte[] content = "x".getBytes(StandardCharsets.UTF_8);
+        JsonNode rawError = body(mvc.perform(internal(put(BASE + "/pages/{id}/attachments/raw", pageId))
+                        .header(InternalApi.IMPORT_KEY_HEADER, "att key")
+                        .header("X-Content-Sha256", sha256(content)).header("X-Filename", "x.txt")
+                        .contentType(MediaType.APPLICATION_OCTET_STREAM).content(content))
+                .andExpect(status().isBadRequest()));
+        assertShape(rawError, fixture("import-key-invalid.response.json"));
+        mvc.perform(internal(post(BASE + "/pages/{id}/comments", pageId))
+                        .header(InternalApi.IMPORT_KEY_HEADER, "댓글-키")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(fixture("create-comment.request.json").toString()))
+                .andExpect(status().isBadRequest());
+        ObjectNode batch = fixture("comments-batch.request.json");
+        ((ObjectNode) batch.withArray("comments").get(1)).put("importKey", "답글	키");
+        mvc.perform(internal(post(BASE + "/pages/{id}/comments:batch", pageId))
+                        .contentType(MediaType.APPLICATION_JSON).content(batch.toString()))
+                .andExpect(status().isBadRequest());
+        ObjectNode upload = fixture("upload-begin.request.json");
+        upload.put("pageId", pageId);
+        upload.put("sha256", "a".repeat(64));
+        mvc.perform(internal(post(BASE + "/uploads")).header(InternalApi.IMPORT_KEY_HEADER, "é")
+                        .contentType(MediaType.APPLICATION_JSON).content(upload.toString()))
+                .andExpect(status().isBadRequest());
+
+        assertThat(attachments.findAll()).isEmpty();
+        assertThat(comments.countByPageId(pageId)).isZero(); // 배치는 검증이 끝나기 전에 아무것도 쓰지 않는다
+        assertThat(jdbc.queryForObject("select count(*) from import_upload_session", Long.class)).isZero();
+    }
+
+    @Test
+    void 조회_경로는_형식을_검증하지_않는다() throws Exception {
+        ObjectNode body = fixture("pages-exist.request.json");
+        body.putArray("ids");
+        body.putArray("importKeys").add("규칙 이전의 키");
+        JsonNode result = postJson("/pages:exists", body);
+        assertThat(result.path("byImportKey").size()).isZero();
+    }
+
     // ── 도우미 ──
 
     private long createWithSlots(int slots) throws Exception {

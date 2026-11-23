@@ -118,7 +118,8 @@ public class WikiImportController {
             @RequestHeader(name = InternalApi.ACTOR_HEADER, required = false) String actor,
             @RequestHeader(name = InternalApi.IMPORT_KEY_HEADER, required = false) String importKey,
             @RequestBody WikiImportRequests.BeginUpload req) {
-        ImportUploadService.Begun begun = uploads.begin(actorId(actor), WikiImportService.normalizeKey(importKey), req);
+        ImportUploadService.Begun begun = uploads.begin(actorId(actor),
+                ImportKeys.forWrite(importKey, InternalApi.IMPORT_KEY_HEADER), req);
         return ResponseEntity.status(begun.created() ? HttpStatus.CREATED : HttpStatus.OK).body(begun.view());
     }
 

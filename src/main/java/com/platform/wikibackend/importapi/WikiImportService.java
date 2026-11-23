@@ -5,6 +5,7 @@ import com.platform.wikibackend.attachment.AttachmentLifecycleStatus;
 import com.platform.wikibackend.attachment.AttachmentService;
 import com.platform.wikibackend.audit.AuditService;
 import com.platform.wikibackend.comment.CommentService;
+import com.platform.wikibackend.config.InternalApi;
 import com.platform.wikibackend.domain.Attachment;
 import com.platform.wikibackend.domain.AuditAction;
 import com.platform.wikibackend.domain.Page;
@@ -104,7 +105,7 @@ public class WikiImportService {
         boolean mapped = req.authorId() != null;
         long authorId = mapped ? req.authorId() : actorId;
         // 저장 전에 다듬는다 — 조회 키와 저장 키가 다르면 멱등이 성립하지 않는다.
-        String importKey = normalizeKey(req.importKey());
+        String importKey = ImportKeys.forWrite(req.importKey(), "importKey");
 
         int slots = req.historySlots() == null ? 0 : req.historySlots();
         if (slots < 0) {
@@ -203,7 +204,7 @@ public class WikiImportService {
                         : filename);
         String declared = checksum == null || checksum.isBlank() ? null
                 : com.platform.wikibackend.importapi.upload.ImportUploadService.sha256(checksum, "checksum");
-        String key = normalizeKey(importKey);
+        String key = ImportKeys.forWrite(importKey, InternalApi.IMPORT_KEY_HEADER);
         Optional<WikiImportResponses.AttachmentRegistered> unchanged =
                 importAttachments.findUnchanged(pageId, name, key, declared);
         if (unchanged.isPresent()) {
@@ -241,7 +242,7 @@ public class WikiImportService {
         }
         String name = com.platform.wikibackend.importapi.upload.ImportUploadService.filename(decodeFilename(rawFilename));
         String declared = com.platform.wikibackend.importapi.upload.ImportUploadService.sha256(sha256, "X-Content-Sha256");
-        String key = normalizeKey(importKey);
+        String key = ImportKeys.forWrite(importKey, InternalApi.IMPORT_KEY_HEADER);
         Optional<WikiImportResponses.AttachmentRegistered> unchanged =
                 importAttachments.findUnchanged(pageId, name, key, declared);
         if (unchanged.isPresent()) {
@@ -345,7 +346,7 @@ public class WikiImportService {
         }
         required(req.body(), "body");
         return writeComment(actorId, pageId, req.parentCommentId(), req.authorId(), req.authorName(), req.body(),
-                req.createdAt(), normalizeKey(importKey));
+                req.createdAt(), ImportKeys.forWrite(importKey, InternalApi.IMPORT_KEY_HEADER));
     }
 
     /**
@@ -360,16 +361,16 @@ public class WikiImportService {
             throw new IllegalArgumentException("댓글은 한 번에 " + MAX_COMMENT_BATCH + "건까지 보낼 수 있습니다");
         }
         for (WikiImportRequests.BatchComment item : items) {
-            if (normalizeKey(item.importKey()) == null) {
+            if (ImportKeys.forWrite(item.importKey(), "importKey") == null) {
                 throw new IllegalArgumentException("댓글 배치의 importKey는 필수입니다");
             }
             required(item.body(), "body");
         }
         List<WikiImportResponses.CommentResult> results = new ArrayList<>();
         for (WikiImportRequests.BatchComment item : items) {
-            String key = normalizeKey(item.importKey());
+            String key = ImportKeys.normalize(item.importKey()); // 위 검증 루프에서 형식 확인 완료
             Long parentId = item.parentCommentId();
-            String parentKey = normalizeKey(item.parentImportKey());
+            String parentKey = ImportKeys.normalize(item.parentImportKey()); // 조회 — 형식 검증 안 함
             if (parentKey != null) {
                 parentId = origins.findByKindAndImportKey(ImportOrigin.Kind.COMMENT, parentKey)
                         .map(ImportOrigin::getTargetId).filter(commentRows::existsById).orElse(null);
@@ -468,7 +469,7 @@ public class WikiImportService {
     public WikiImportResponses.PagesExist pagesExist(WikiImportRequests.PagesExist req) {
         List<Long> ids = req == null || req.ids() == null ? List.of() : req.ids();
         List<String> keys = req == null || req.importKeys() == null ? List.of()
-                : req.importKeys().stream().map(WikiImportService::normalizeKey)
+                : req.importKeys().stream().map(ImportKeys::normalize)
                         .filter(java.util.Objects::nonNull).distinct().toList();
         if (ids.size() > MAX_EXISTS_BATCH || keys.size() > MAX_EXISTS_BATCH) {
             throw new IllegalArgumentException("한 번에 " + MAX_EXISTS_BATCH + "개까지 확인할 수 있습니다");
@@ -581,15 +582,6 @@ public class WikiImportService {
         // 타입 문자열은 여기서 검증한다 — 저장 직전에 터지면 절반만 걸린 제한이 남는다.
         raw.forEach(RestrictionPrincipal::toType);
         return raw;
-    }
-
-    /** 키는 엔진이 정하는 불투명한 문자열이다 — 다듬기만 하고 형식은 보지 않는다. */
-    static String normalizeKey(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        String trimmed = raw.trim();
-        return trimmed.isEmpty() ? null : trimmed;
     }
 
     /** 같은 키의 살아 있는 문서(휴지통 행은 @SQLRestriction이 뺀다 — 부분 유니크 인덱스와 같은 범위). */
