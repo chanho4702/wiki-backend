@@ -6,6 +6,7 @@ import com.platform.wikibackend.importapi.dto.WikiImportResponses;
 import io.swagger.v3.oas.annotations.Hidden;
 import lombok.RequiredArgsConstructor;
 import com.platform.wikibackend.importapi.upload.ImportUploadService;
+import com.platform.wikibackend.page.PageMoveService;
 import com.platform.wikibackend.page.TrashService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
@@ -45,6 +46,7 @@ public class WikiImportController {
     private final ImportUploadService uploads;
     private final ImportSpaceService spacesService;
     private final TrashService trash;
+    private final PageMoveService moves;
 
     @PostMapping("/pages")
     public WikiImportResponses.PageWritten createPage(@RequestHeader(name = InternalApi.ACTOR_HEADER,
@@ -236,6 +238,19 @@ public class WikiImportController {
                                                                 required = false) String actor,
                                                         @RequestBody WikiImportRequests.CreateSpace req) {
         return spacesService.create(actorId(actor), req);
+    }
+
+    /** 델타의 문서 이동(WIKI-2, E-2.11) — 사용자 이동과 같은 구조 규칙, 권한 검사 없음, 같은 자리면 UNCHANGED. */
+    @PostMapping("/pages/{pageId}/move")
+    public WikiImportResponses.PageMoved movePage(@RequestHeader(name = InternalApi.ACTOR_HEADER,
+                                                          required = false) String actor,
+                                                  @PathVariable long pageId,
+                                                  @RequestBody WikiImportRequests.MovePage req) {
+        long actorId = actorId(actor);
+        PageMoveService.ImportedMove moved = moves.moveImported(actorId, pageId, req.parentId(), req.position(),
+                req.expectedVersion());
+        return new WikiImportResponses.PageMoved(moved.pageId(), moved.parentId(), moved.position(), moved.sortOrder(),
+                moved.version(), moved.outcome());
     }
 
     /** 원본 삭제 전파(WIKI-2 W6, E-2.13) — 이관 문서만, 휴지통으로(복구 가능), 멱등. */

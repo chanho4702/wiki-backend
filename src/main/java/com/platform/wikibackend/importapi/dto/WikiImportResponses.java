@@ -180,6 +180,10 @@ public final class WikiImportResponses {
                              long attachmentBytes, long commentCount, long revisionCount, long openUploadSessions) {
     }
 
+    /** POST /pages/{id}/move — outcome MOVED / UNCHANGED(이미 그 부모·그 자리). position은 0부터, sortOrder는 1부터. */
+    public record PageMoved(long pageId, Long parentId, int position, long sortOrder, int version, String outcome) {
+    }
+
     /** POST /pages/{id}/trash — outcome TRASHED / ALREADY_TRASHED. trashedIds는 루트 먼저(cascade면 하위 포함). */
     public record PageTrashed(long pageId, String outcome, List<Long> trashedIds, List<Long> promotedIds) {
     }

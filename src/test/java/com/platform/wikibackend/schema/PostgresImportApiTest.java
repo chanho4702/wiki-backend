@@ -43,6 +43,7 @@ class PostgresImportApiTest extends PostgresTestSupport {
     @Autowired WikiImportService imports;
     @Autowired ImportSpaceService importSpaces;
     @Autowired com.platform.wikibackend.page.TrashService trash;
+    @Autowired com.platform.wikibackend.page.PageMoveService moves;
 
     long spaceId;
     long pageId;
@@ -145,6 +146,25 @@ class PostgresImportApiTest extends PostgresTestSupport {
         assertThat(importSpaces.importedPages(spaceId, null, null).pages())
                 .extracting(WikiImportResponses.ImportedPageItem::pageId).doesNotContain(id);
         assertThat(importSpaces.stats(spaceId).attachmentCount()).isZero(); // 휴지통 문서의 첨부는 세지 않는다
+    }
+
+    @Test
+    void 이관_문서_이동이_운영_스키마에서_돈다() {
+        long parent = imports.createPage(ACTOR, page("pg-mv-p-" + SEQ.incrementAndGet())).pageId();
+        long child = imports.createPage(ACTOR, page("pg-mv-c-" + SEQ.incrementAndGet())).pageId();
+
+        var moved = moves.moveImported(ACTOR, child, parent, 0, null);
+        var again = moves.moveImported(ACTOR, child, parent, 0, null);
+
+        assertThat(moved.outcome()).isEqualTo("MOVED");
+        assertThat(again.outcome()).isEqualTo("UNCHANGED");
+        assertThat(jdbc.queryForObject("select parent_id from page where id = ?", Long.class, child)).isEqualTo(parent);
+    }
+
+    private WikiImportRequests.CreatePage page(String key) {
+        return new WikiImportRequests.CreatePage(spaceId, null, key, null, "이동 " + key, "",
+                Instant.parse("2020-01-01T00:00:00Z"), Instant.parse("2021-01-01T00:00:00Z"), null, "원본", null, null,
+                List.of(), null, 0);
     }
 
     private static String sha(byte[] b) {

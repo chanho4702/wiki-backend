@@ -1,6 +1,7 @@
 package com.platform.wikibackend.page;
 
 import com.platform.wikibackend.collaboration.CollaborationAccessChange;
+import com.platform.common.error.ConflictException;
 import com.platform.common.error.NotFoundException;
 import com.platform.wikibackend.domain.Page;
 import com.platform.wikibackend.domain.PageType;
@@ -78,11 +79,7 @@ public class PageMoveService {
         if (!Objects.equals(locked.getParentId(), req.parentId())) {
             structure.validateParent(locked.getSpaceId(), req.parentId(), pageId);
         }
-        Long previousParentId = locked.getParentId();
-        boolean regrouped = !Objects.equals(previousParentId, req.parentId());
-
-        List<Page> group = new ArrayList<>(pages.findSiblings(locked.getSpaceId(), req.parentId()));
-        group.removeIf(sibling -> sibling.getId().equals(pageId));
+        List<Page> group = siblingsWithout(locked, req.parentId());
         int insertAt = -1;
         if (req.beforeId() != null) {
             for (int i = 0; i < group.size(); i++) {
@@ -91,15 +88,99 @@ public class PageMoveService {
         }
         // beforeId가 그룹에 없으면(드래그 중 stale 참조) 조용히 맨 뒤 — 화면은 이동 후 재조회한다
         if (insertAt < 0) insertAt = group.size();
-        locked.rankTo(req.parentId(), locked.getSortOrder());
+        place(userId, locked, req.parentId(), group, insertAt);
+        return PageResponse.from(locked);
+    }
+
+    /** 대상 그룹(새 부모의 형제들)에서 옮기는 문서를 뺀 목록 — 정렬 순서 그대로. */
+    private List<Page> siblingsWithout(Page locked, Long parentId) {
+        List<Page> group = new ArrayList<>(pages.findSiblings(locked.getSpaceId(), parentId));
+        group.removeIf(sibling -> sibling.getId().equals(locked.getId()));
+        return group;
+    }
+
+    /**
+     * 같은 스페이스 안 배치의 공통 꼬리 — 사용자 이동과 이관 이동(moveImported)이 같은 규칙을 탄다. 그룹 안 insertAt 자리에
+     * 놓고 1..n으로 다시 매기며, 부모가 바뀌었으면 떠난 그룹을 조밀화하고 색인 이벤트를 낸다. 호출부가 스페이스·행 잠금과
+     * 부모 검증(validateParent)을 끝낸 뒤 부른다.
+     */
+    private void place(long actorId, Page locked, Long parentId, List<Page> group, int insertAt) {
+        Long previousParentId = locked.getParentId();
+        boolean regrouped = !Objects.equals(previousParentId, parentId);
+        locked.rankTo(parentId, locked.getSortOrder());
         group.add(insertAt, locked);
         for (int i = 0; i < group.size(); i++) group.get(i).resequence(i + 1L);
         if (regrouped) {
-            structure.resequenceSiblings(locked.getSpaceId(), previousParentId, pageId);
+            structure.resequenceSiblings(locked.getSpaceId(), previousParentId, locked.getId());
             // 부모가 바뀐 사실이 나가지 않으면 색인·활동피드가 스테일해진다(순수 재정렬은 색인 무관)
-            events.afterCommit(WikiEvents.pageUpdated(userId, locked));
+            events.afterCommit(WikiEvents.pageUpdated(actorId, locked));
         }
-        return PageResponse.from(locked);
+    }
+
+    // ── 이관 델타의 문서 이동(WIKI-2, 계약 E-2.11) ──
+
+    /** 결과 — outcome: MOVED(자리를 바꿈) / UNCHANGED(이미 그 부모·그 자리 — 아무것도 하지 않음). position은 0부터. */
+    public record ImportedMove(long pageId, Long parentId, int position, long sortOrder, int version, String outcome) {
+        public static final String MOVED = "MOVED";
+        public static final String UNCHANGED = "UNCHANGED";
+    }
+
+    /**
+     * 원본에서 위치가 바뀐 이관 문서를 옮긴다(델타). 권한 검사는 없다(import API 원칙 — 엔진이 잡 요청자의 스페이스 ADMIN을
+     * 이미 확인했다). 나머지는 사용자 이동과 같은 규칙이다: 같은 스페이스만, 자기 자신·자손 아래 금지(validateParent), 보관 문서·
+     * 보관된 부모 거부, 블로그 거부, 스페이스 행 잠금 아래 형제 재정렬, 부모가 바뀌면 공동 편집 세션 권한 재확인과 색인 이벤트.
+     *
+     * position은 새 부모의 형제 목록(옮기는 문서 제외)에서의 0부터 자리다. null이면 같은 부모일 때 제자리, 다른 부모면 맨 뒤.
+     * 목록보다 크면 맨 뒤. 이미 그 부모·그 자리면 UNCHANGED(재전송 멱등). expectedVersion이 현재 버전과 다르면 409 — 이동은
+     * 버전을 올리지 않으므로, 그 사이 사람·공동 편집이 본문을 고쳤는지를 엔진이 알 수 있게 한다.
+     */
+    public ImportedMove moveImported(long actorId, long pageId, Long parentId, Integer position, Long expectedVersion) {
+        Page page = structure.getOwned(pageId);
+        if (expectedVersion != null && expectedVersion.longValue() != page.getVersion()) {
+            throw new ConflictException("다른 사용자가 먼저 수정했습니다 (현재 버전 " + page.getVersion()
+                    + ", 요청 " + expectedVersion + ")");
+        }
+        if (page.getType() == PageType.BLOG) {
+            throw new IllegalArgumentException("블로그 글은 트리에 속하지 않아 옮길 수 없습니다");
+        }
+        if (position != null && position < 0) {
+            throw new IllegalArgumentException("position은 0 이상이어야 합니다");
+        }
+        PageWriteGuard.requireWritable(page);
+        if (parentId != null) {
+            Page parent = pages.findById(parentId)
+                    .orElseThrow(() -> new NotFoundException("부모 페이지 없음: " + parentId));
+            PageWriteGuard.requireWritableParent(parent);
+        }
+        spaces.lockForReorder(page.getSpaceId());
+        Page locked = pages.findByIdForUpdate(pageId)
+                .orElseThrow(() -> new NotFoundException("페이지 없음: " + pageId));
+        boolean sameParent = Objects.equals(locked.getParentId(), parentId);
+        if (!sameParent) {
+            structure.validateParent(locked.getSpaceId(), parentId, pageId); // 다른 스페이스·순환은 400
+        }
+        List<Page> group = siblingsWithout(locked, parentId);
+        int current = -1;
+        if (sameParent) {
+            List<Page> all = pages.findSiblings(locked.getSpaceId(), parentId);
+            for (int i = 0; i < all.size(); i++) {
+                if (all.get(i).getId().equals(pageId)) { current = i; break; }
+            }
+        }
+        int target = position == null
+                ? (sameParent && current >= 0 ? current : group.size())
+                : Math.min(position, group.size());
+        if (sameParent && current == target) {
+            return new ImportedMove(pageId, parentId, current, locked.getSortOrder(), locked.getVersion(),
+                    ImportedMove.UNCHANGED);
+        }
+        if (!sameParent) {
+            // 부모가 바뀌면 서브트리의 상속 제한이 바뀐다 — 열린 공동 편집 세션이 권한을 다시 확인하게(사용자 이동과 같다).
+            collaborationAccess.afterCommit(structure.collectSubtree(pageId).stream().map(Page::getId).toList());
+        }
+        place(actorId, locked, parentId, group, target);
+        return new ImportedMove(pageId, parentId, target, locked.getSortOrder(), locked.getVersion(),
+                ImportedMove.MOVED);
     }
 
     /**

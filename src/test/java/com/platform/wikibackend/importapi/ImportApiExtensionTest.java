@@ -542,6 +542,103 @@ class ImportApiExtensionTest {
         assertThat(result.path("byImportKey").size()).isZero();
     }
 
+    // ── 델타 문서 이동(E-2.11, Codex 72 #9) ──
+
+    @Test
+    void 이관_이동은_부모와_자리를_바꾸고_형제를_다시_매기며_같은_자리_재전송은_UNCHANGED() throws Exception {
+        long a = createWithSlots(0, "mv-a");
+        long b = createWithSlots(0, "mv-b");
+        long c = createWithSlots(0, "mv-c");
+        long d = createChild(a, "mv-d");
+        events.reset();
+
+        ObjectNode body = fixture("move-page.request.json");
+        body.put("parentId", a);
+        body.put("position", 0);
+        JsonNode moved = postJson("/pages/" + c + "/move", body);
+
+        assertThat(moved.path("outcome").asText()).isEqualTo("MOVED");
+        assertThat(moved.path("parentId").asLong()).isEqualTo(a);
+        assertThat(moved.path("position").asInt()).isZero();
+        assertShape(moved, fixture("move-page.response.json"));
+        assertThat(childrenOrder(a)).containsExactly(c, d);
+        assertThat(rootOrder()).containsExactly(a, b);
+        assertThat(jdbc.queryForList("select sort_order from page where parent_id is null and space_id = ? order by sort_order",
+                Long.class, spaceId)).containsExactly(1L, 2L); // 떠난 그룹도 1..n으로 조밀화
+        assertThat(events.events).extracting(EventEnvelope::getPayloadCase)
+                .containsExactly(EventEnvelope.PayloadCase.PAGE_UPDATED);
+
+        events.reset();
+        JsonNode again = postJson("/pages/" + c + "/move", body);
+        assertThat(again.path("outcome").asText()).isEqualTo("UNCHANGED");
+        assertThat(events.events).isEmpty();
+
+        // 같은 부모 안 재정렬: 루트의 B를 맨 앞으로 — 부모가 그대로라 색인 이벤트는 없다
+        ObjectNode reorder = fixture("move-page.request.json");
+        reorder.putNull("parentId");
+        reorder.put("position", 0);
+        assertThat(postJson("/pages/" + b + "/move", reorder).path("outcome").asText()).isEqualTo("MOVED");
+        assertThat(rootOrder()).containsExactly(b, a);
+        assertThat(events.events).isEmpty();
+
+        // position null + 같은 부모 = 제자리(UNCHANGED), 다른 부모로 + null = 맨 뒤
+        reorder.putNull("position");
+        assertThat(postJson("/pages/" + b + "/move", reorder).path("outcome").asText()).isEqualTo("UNCHANGED");
+        assertThat(postJson("/pages/" + d + "/move", reorder).path("position").asInt()).isEqualTo(2);
+        assertThat(rootOrder()).containsExactly(b, a, d);
+    }
+
+    @Test
+    void 이관_이동의_순환_다른_스페이스는_400_없는_부모는_404_버전_불일치는_409() throws Exception {
+        long a = createWithSlots(0, "mv2-a");
+        long d = createChild(a, "mv2-d");
+        ObjectNode cycle = fixture("move-page.request.json");
+        cycle.put("parentId", d);
+        mvc.perform(internal(post(BASE + "/pages/{id}/move", a)).contentType(MediaType.APPLICATION_JSON)
+                        .content(cycle.toString()))
+                .andExpect(status().isBadRequest());
+
+        long otherSpace = spaces.save(Space.of("OTH", "다른 곳", null, ACTOR)).getId();
+        long foreign = pagesRepo.save(com.platform.wikibackend.domain.Page.of(otherSpace, null, "남의 문서", "", ACTOR)).getId();
+        ObjectNode cross = fixture("move-page.request.json");
+        cross.put("parentId", foreign);
+        JsonNode crossError = body(mvc.perform(internal(post(BASE + "/pages/{id}/move", a))
+                        .contentType(MediaType.APPLICATION_JSON).content(cross.toString()))
+                .andExpect(status().isBadRequest()));
+        assertThat(crossError.path("error").asText()).contains("같은 스페이스");
+
+        ObjectNode missing = fixture("move-page.request.json");
+        missing.put("parentId", 9_999_999L);
+        mvc.perform(internal(post(BASE + "/pages/{id}/move", a)).contentType(MediaType.APPLICATION_JSON)
+                        .content(missing.toString()))
+                .andExpect(status().isNotFound());
+        mvc.perform(internal(post(BASE + "/pages/{id}/move", 9_999_999L)).contentType(MediaType.APPLICATION_JSON)
+                        .content(fixture("move-page.request.json").put("parentId", a).toString()))
+                .andExpect(status().isNotFound());
+
+        int version = jdbc.queryForObject("select version from page where id = ?", Integer.class, d);
+        ObjectNode stale = fixture("move-page.request.json");
+        stale.putNull("parentId");
+        stale.put("expectedVersion", version + 1);
+        mvc.perform(internal(post(BASE + "/pages/{id}/move", d)).contentType(MediaType.APPLICATION_JSON)
+                        .content(stale.toString()))
+                .andExpect(status().isConflict());
+        assertThat(jdbc.queryForObject("select parent_id from page where id = ?", Long.class, d)).isEqualTo(a);
+
+        stale.put("expectedVersion", version);
+        assertThat(postJson("/pages/" + d + "/move", stale).path("parentId").isNull()).isTrue();
+    }
+
+    private List<Long> childrenOrder(long parentId) {
+        return jdbc.queryForList("select id from page where parent_id = ? and deleted_at is null order by sort_order",
+                Long.class, parentId);
+    }
+
+    private List<Long> rootOrder() {
+        return jdbc.queryForList("select id from page where parent_id is null and space_id = ? and deleted_at is null"
+                + " order by sort_order", Long.class, spaceId);
+    }
+
     // ── 링크 정리 재개 멱등·expectedVersion(BE1 64 #3) ──
 
     @Test

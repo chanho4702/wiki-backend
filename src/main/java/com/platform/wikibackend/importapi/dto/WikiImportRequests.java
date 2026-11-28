@@ -169,6 +169,13 @@ public final class WikiImportRequests {
     public record TrashPage(String expectedImportKey, Boolean cascade) {
     }
 
+    /**
+     * POST /pages/{id}/move — 델타의 문서 이동(E-2.11). parentId null = 스페이스 루트. position은 새 부모 형제 목록(옮기는 문서 제외)의
+     * 0부터 자리(null = 같은 부모면 제자리, 아니면 맨 뒤). expectedVersion(선택)이 현재 버전과 다르면 409.
+     */
+    public record MovePage(Long parentId, Integer position, Long expectedVersion) {
+    }
+
     /** POST /spaces — 키 멱등. */
     public record CreateSpace(String key, String name, String description) {
     }
