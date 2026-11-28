@@ -42,6 +42,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -77,6 +78,8 @@ class ImportApiExtensionTest {
     @Autowired ImportBulkhead bulkhead;
     @Autowired WikiImportService service;
     @Autowired com.platform.wikibackend.repository.PageRepository pagesRepo;
+    @Autowired com.platform.wikibackend.page.PageMoveService moves;
+    @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
 
     MockMvc mvc;
     long spaceId;
@@ -627,6 +630,59 @@ class ImportApiExtensionTest {
 
         stale.put("expectedVersion", version);
         assertThat(postJson("/pages/" + d + "/move", stale).path("parentId").isNull()).isTrue();
+    }
+
+    /** 루트에 섞인 블로그 글은 트리 자리 계산에 들어가지 않는다(Codex 75 P1): [블로그, A, B]에서 B는 자리 1이다. */
+    @Test
+    void 루트의_블로그_글은_자리_계산에서_빠진다() throws Exception {
+        ObjectNode blog = fixture("create-page-history-slots.request.json");
+        blog.put("spaceId", spaceId);
+        blog.put("importKey", "mv-blog");
+        blog.put("type", "blog");
+        blog.put("historySlots", 0);
+        long blogId = postJson("/pages", blog).path("pageId").asLong();
+        long a = createWithSlots(0, "mv3-a");
+        long b = createWithSlots(0, "mv3-b");
+        assertThat(jdbc.queryForList("select id from page where parent_id is null and space_id = ? order by sort_order",
+                Long.class, spaceId)).containsExactly(blogId, a, b);
+
+        ObjectNode stay = fixture("move-page.request.json");
+        stay.putNull("parentId");
+        stay.put("position", 1);
+        JsonNode same = postJson("/pages/" + b + "/move", stay);
+        assertThat(same.path("outcome").asText()).isEqualTo("UNCHANGED");
+        assertThat(same.path("position").asInt()).isEqualTo(1);
+
+        stay.put("position", 0);
+        JsonNode front = postJson("/pages/" + b + "/move", stay);
+        assertThat(front.path("outcome").asText()).isEqualTo("MOVED");
+        assertThat(front.path("position").asInt()).isZero();
+        assertThat(jdbc.queryForList("select id from page where parent_id is null and space_id = ? and type <> 'BLOG'"
+                + " order by sort_order", Long.class, spaceId)).containsExactly(b, a);
+    }
+
+    /**
+     * 읽기와 잠금 사이에 커밋된 편집을 잠근 뒤 다시 읽어 본다(Codex 75 P1) — 같은 트랜잭션이 문서를 먼저 읽어 영속 컨텍스트에
+     * 올려 둔 상태에서 다른 연결이 버전을 올리면, 낡은 expectedVersion은 409여야 한다.
+     */
+    @Test
+    void 읽은_뒤_잠그기_전에_커밋된_편집은_409() throws Exception {
+        long page = createWithSlots(0, "mv4-a");
+        int version = jdbc.queryForObject("select version from page where id = ?", Integer.class, page);
+        org.springframework.transaction.support.TransactionTemplate tx =
+                new org.springframework.transaction.support.TransactionTemplate(transactions);
+
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> {
+            pagesRepo.findById(page).orElseThrow(); // 먼저 읽어 둔다(이동 경로의 getOwned와 같은 상태)
+            Thread editor = new Thread(() -> jdbc.update("update page set version = version + 1 where id = ?", page));
+            editor.start();
+            try {
+                editor.join();
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            moves.moveImported(ACTOR, page, null, 0, (long) version);
+        })).isInstanceOf(com.platform.common.error.ConflictException.class);
     }
 
     private List<Long> childrenOrder(long parentId) {

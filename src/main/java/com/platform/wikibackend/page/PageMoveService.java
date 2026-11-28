@@ -34,6 +34,8 @@ public class PageMoveService {
     private final EventRelay events;
     private final PageStructure structure;
     private final CollaborationAccessChange collaborationAccess;
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager em;
 
     /**
      * 트리 이동/재정렬(P1-001) — 부모 변경과 형제 순서를 한 트랜잭션에서 처리한다.
@@ -76,6 +78,7 @@ public class PageMoveService {
         spaces.lockForReorder(page.getSpaceId());
         Page locked = pages.findByIdForUpdate(pageId)
                 .orElseThrow(() -> new NotFoundException("페이지 없음: " + pageId));
+        em.refresh(locked); // getOwned가 올린 엔티티는 FOR UPDATE가 갱신하지 않는다 — 잠근 시점의 부모·순번으로 판단(Codex 75)
         if (!Objects.equals(locked.getParentId(), req.parentId())) {
             structure.validateParent(locked.getSpaceId(), req.parentId(), pageId);
         }
@@ -135,41 +138,49 @@ public class PageMoveService {
      * 버전을 올리지 않으므로, 그 사이 사람·공동 편집이 본문을 고쳤는지를 엔진이 알 수 있게 한다.
      */
     public ImportedMove moveImported(long actorId, long pageId, Long parentId, Integer position, Long expectedVersion) {
-        Page page = structure.getOwned(pageId);
-        if (expectedVersion != null && expectedVersion.longValue() != page.getVersion()) {
-            throw new ConflictException("다른 사용자가 먼저 수정했습니다 (현재 버전 " + page.getVersion()
-                    + ", 요청 " + expectedVersion + ")");
-        }
-        if (page.getType() == PageType.BLOG) {
-            throw new IllegalArgumentException("블로그 글은 트리에 속하지 않아 옮길 수 없습니다");
-        }
         if (position != null && position < 0) {
             throw new IllegalArgumentException("position은 0 이상이어야 합니다");
         }
-        PageWriteGuard.requireWritable(page);
+        Page page = structure.getOwned(pageId);
+        spaces.lockForReorder(page.getSpaceId());
+        Page locked = pages.findByIdForUpdate(pageId)
+                .orElseThrow(() -> new NotFoundException("페이지 없음: " + pageId));
+        // 잠근 뒤 다시 읽는다(Codex 75 P1) — getOwned가 이미 영속 컨텍스트에 올린 엔티티는 FOR UPDATE 질의가 갱신하지 않는다.
+        // 읽기와 잠금 사이에 커밋된 편집을 못 보면 낡은 버전으로 expectedVersion을 통과시킨다. 검사는 전부 잠근 상태로 한다.
+        em.refresh(locked);
+        if (expectedVersion != null && expectedVersion.longValue() != locked.getVersion()) {
+            throw new ConflictException("다른 사용자가 먼저 수정했습니다 (현재 버전 " + locked.getVersion()
+                    + ", 요청 " + expectedVersion + ")");
+        }
+        if (locked.getType() == PageType.BLOG) {
+            throw new IllegalArgumentException("블로그 글은 트리에 속하지 않아 옮길 수 없습니다");
+        }
+        PageWriteGuard.requireWritable(locked);
         if (parentId != null) {
             Page parent = pages.findById(parentId)
                     .orElseThrow(() -> new NotFoundException("부모 페이지 없음: " + parentId));
             PageWriteGuard.requireWritableParent(parent);
         }
-        spaces.lockForReorder(page.getSpaceId());
-        Page locked = pages.findByIdForUpdate(pageId)
-                .orElseThrow(() -> new NotFoundException("페이지 없음: " + pageId));
         boolean sameParent = Objects.equals(locked.getParentId(), parentId);
         if (!sameParent) {
             structure.validateParent(locked.getSpaceId(), parentId, pageId); // 다른 스페이스·순환은 400
         }
+        // 자리는 트리 형제(블로그 제외)로 센다(Codex 75 P1) — 루트 그룹에는 트리에 안 보이는 블로그 글이 섞여 있어, 전체 목록의
+        // 순번으로 세면 [블로그, A, B]에서 B의 자리가 2가 되어 원본 순서와 어긋났다. 실제 배치는 전체 목록 안에서 그 트리 형제
+        // 앞에 넣는 것으로 옮긴다.
         List<Page> group = siblingsWithout(locked, parentId);
+        List<Page> tree = group.stream().filter(p -> p.getType() != PageType.BLOG).toList();
         int current = -1;
         if (sameParent) {
-            List<Page> all = pages.findSiblings(locked.getSpaceId(), parentId);
+            List<Page> all = pages.findSiblings(locked.getSpaceId(), parentId).stream()
+                    .filter(p -> p.getType() != PageType.BLOG).toList();
             for (int i = 0; i < all.size(); i++) {
                 if (all.get(i).getId().equals(pageId)) { current = i; break; }
             }
         }
         int target = position == null
-                ? (sameParent && current >= 0 ? current : group.size())
-                : Math.min(position, group.size());
+                ? (sameParent && current >= 0 ? current : tree.size())
+                : Math.min(position, tree.size());
         if (sameParent && current == target) {
             return new ImportedMove(pageId, parentId, current, locked.getSortOrder(), locked.getVersion(),
                     ImportedMove.UNCHANGED);
@@ -178,7 +189,8 @@ public class PageMoveService {
             // 부모가 바뀌면 서브트리의 상속 제한이 바뀐다 — 열린 공동 편집 세션이 권한을 다시 확인하게(사용자 이동과 같다).
             collaborationAccess.afterCommit(structure.collectSubtree(pageId).stream().map(Page::getId).toList());
         }
-        place(actorId, locked, parentId, group, target);
+        int insertAt = target < tree.size() ? group.indexOf(tree.get(target)) : group.size();
+        place(actorId, locked, parentId, group, insertAt);
         return new ImportedMove(pageId, parentId, target, locked.getSortOrder(), locked.getVersion(),
                 ImportedMove.MOVED);
     }
