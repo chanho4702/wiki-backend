@@ -35,12 +35,21 @@ class MinioPresignIntegrationTest {
     private static final String USER = "wikiminio";
     private static final String PASSWORD = "wikiminio-secret";
 
+    /**
+     * Docker Hub의 minio/minio는 더 이상 받을 수 없다(2026-11 CI "denied", quay.io도 manifest 없음 — 로컬 캐시로만 녹색이었다).
+     * Chainguard가 계속 빌드·배포하는 MinIO 이미지를 digest로 고정한다(서명 검사는 같은 MinIO 서버 코드). 갱신하려면
+     * `docker manifest inspect cgr.dev/chainguard/minio:latest`로 받을 수 있는지 먼저 확인한 뒤 digest를 바꾼다.
+     * 이미지 사용자가 비루트(65532)라 데이터 경로는 쓰기 가능한 /tmp 아래에 둔다.
+     */
+    static final String IMAGE =
+            "cgr.dev/chainguard/minio@sha256:37919418497f2f8ac6ef5c18760fcd01d1c8f2d17d36723fae0cb2fae67d8093";
+
     @Container
     static final GenericContainer<?> MINIO = new GenericContainer<>(
-            DockerImageName.parse("minio/minio:RELEASE.2025-07-23T15-54-02Z"))
+            DockerImageName.parse(IMAGE).asCompatibleSubstituteFor("minio/minio"))
             .withEnv("MINIO_ROOT_USER", USER)
             .withEnv("MINIO_ROOT_PASSWORD", PASSWORD)
-            .withCommand("server", "/data")
+            .withCommand("server", "/tmp/minio-data")
             .withExposedPorts(9000)
             .waitingFor(Wait.forHttp("/minio/health/live").forPort(9000));
 
@@ -74,13 +83,22 @@ class MinioPresignIntegrationTest {
             StoredObject stored = storage.completeMultipart(target, parts.stream()
                     .map(p -> new CompletedPart(p.partNumber(), p.etag())).toList());
             assertThat(storage.open(stored.bucket(), stored.key(), stored.version()).contentLength()).isEqualTo(size);
+            // 형식은 위키가 바이트로 판정한다 — presigned로 올라간 완성본의 앞 16바이트가 PNG로 판정돼야 한다(Codex 61 P1 경로)
+            try (java.io.InputStream in = storage.open(stored.bucket(), stored.key(), stored.version()).getInputStream()) {
+                assertThat(AttachmentService.detectContentType(in.readNBytes(16))).isEqualTo("image/png");
+            }
         }
     }
+
+    private static final byte[] PNG = {(byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
 
     private static int put(HttpClient http, String url, PresignedPart signed, long offset, long length) throws Exception {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(url))
                 .PUT(HttpRequest.BodyPublishers.fromPublisher(
-                        HttpRequest.BodyPublishers.ofInputStream(() -> SyntheticBytes.slice(8, offset, length)), length));
+                        HttpRequest.BodyPublishers.ofInputStream(() -> offset == 0
+                                ? new java.io.SequenceInputStream(new java.io.ByteArrayInputStream(PNG),
+                                        SyntheticBytes.slice(8, PNG.length, length - PNG.length))
+                                : SyntheticBytes.slice(8, offset, length)), length));
         signed.headers().forEach(request::header);
         return http.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode();
     }
