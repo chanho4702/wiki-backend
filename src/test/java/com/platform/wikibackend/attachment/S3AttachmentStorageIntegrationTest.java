@@ -56,6 +56,27 @@ class S3AttachmentStorageIntegrationTest {
         }
     }
 
+    /** 동영상 탐색(HTTP Range)용 부분 읽기 — 실제 S3 API(s3mock)에서 요청한 구간만 온다. */
+    @Test
+    void 부분_읽기는_요청한_바이트_구간만_돌려준다() throws Exception {
+        URI endpoint = URI.create("http://" + S3MOCK.getHost() + ":" + S3MOCK.getMappedPort(9090));
+        try (S3Client client = newClient(endpoint)) {
+            client.createBucket(b -> b.bucket("wiki-range"));
+            S3AttachmentStorage storage = new S3AttachmentStorage(client, "wiki-range");
+            byte[] bytes = new byte[4096];
+            for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) (i * 31);
+            StoredObject stored = storage.store(new ByteArrayInputStream(bytes), bytes.length, "video/mp4");
+
+            try (java.io.InputStream in = storage.openRange(stored.bucket(), stored.key(), stored.version(), 1000, 24)) {
+                assertThat(in.readAllBytes()).containsExactly(java.util.Arrays.copyOfRange(bytes, 1000, 1024));
+            }
+            try (java.io.InputStream in = storage.openRange(stored.bucket(), stored.key(), stored.version(),
+                    4090, 6)) {
+                assertThat(in.readAllBytes()).containsExactly(java.util.Arrays.copyOfRange(bytes, 4090, 4096));
+            }
+        }
+    }
+
     /**
      * 고아 리포트용 전수 목록 — 페이지 경계를 넘어 키 오름차순으로 끝까지 흘리고, sink가 false면 멈춘다.
      * 페이지 크기를 2로 줄여 continuation token 경로를 실제로 탄다.

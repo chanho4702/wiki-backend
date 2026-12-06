@@ -231,7 +231,7 @@ public class WikiImportService {
     }
 
     /**
-     * 소형 첨부 raw 업로드(WIKI-2 E-2.2) — multipart가 아니라 본문 그대로의 바이트. 위키는 앞 16바이트만 메모리에 올리고
+     * 소형 첨부 raw 업로드(WIKI-2 E-2.2) — multipart가 아니라 본문 그대로의 바이트. 위키는 앞 64바이트만 메모리에 올리고
      * 나머지는 지문을 계산하며 저장소로 흘린다. 선언한 sha256·길이와 다르면 객체를 지우고 422(재전송 가능)를 준다.
      */
     public WikiImportResponses.AttachmentRegistered registerRaw(long actorId, long pageId, String rawFilename,

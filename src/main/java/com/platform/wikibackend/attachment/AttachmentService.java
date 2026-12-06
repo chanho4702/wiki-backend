@@ -13,7 +13,6 @@ import com.platform.wikibackend.permission.WikiAction;
 import com.platform.wikibackend.repository.AttachmentRepository;
 import com.platform.wikibackend.space.SpaceService;
 import lombok.RequiredArgsConstructor;
-import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
@@ -152,7 +151,7 @@ public class AttachmentService {
     /**
      * 이관용 스테이징 — 바이트를 저장소에 **스트림으로** 넣고 좌표·지문만 돌려준다. 아직 어떤 페이지에도 붙지 않는다.
      *
-     * 예전에는 byte[]를 받았다(S-04) — 위키 힙(약 384MB)보다 큰 첨부 하나로 위키 전체가 죽었다. 지금은 앞 16바이트만
+     * 예전에는 byte[]를 받았다(S-04) — 위키 힙(약 384MB)보다 큰 첨부 하나로 위키 전체가 죽었다. 지금은 앞 64바이트(SNIFF_HEADER_BYTES)만
      * 메모리에 올려 형식을 판정하고, 나머지는 지문을 계산하며 그대로 저장소로 흘린다. 받은 바이트 수가 선언과 다르면
      * 객체를 지우고 {@link com.platform.wikibackend.common.IntegrityMismatchException}(422)을 던진다.
      *
@@ -162,7 +161,7 @@ public class AttachmentService {
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
     public StagedObject stageImported(InputStream source, long declaredLength) {
         try {
-            byte[] header = source.readNBytes(16);
+            byte[] header = source.readNBytes(SNIFF_HEADER_BYTES);
             String contentType = AttachmentMediaTypes.detect(new java.io.ByteArrayInputStream(header));
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             CountingInputStream counted = new CountingInputStream(new DigestInputStream(
@@ -182,7 +181,10 @@ public class AttachmentService {
         }
     }
 
-    /** 스트림 앞 16바이트로 형식을 판정한다 — 이관 업로드 세션이 첫 파트에서 쓴다. */
+    /** 형식 판정에 필요한 앞부분 바이트 수 — 스트림을 미리 읽어 판정하는 호출부가 이만큼 읽는다. */
+    public static final int SNIFF_HEADER_BYTES = AttachmentMediaTypes.SNIFF_BYTES;
+
+    /** 스트림 앞 {@link #SNIFF_HEADER_BYTES}바이트로 형식을 판정한다 — 이관 업로드 세션이 첫 파트에서 쓴다. */
     public static String detectContentType(byte[] header) {
         try {
             return AttachmentMediaTypes.detect(new java.io.ByteArrayInputStream(header));
@@ -291,9 +293,7 @@ public class AttachmentService {
         com.platform.wikibackend.domain.AttachmentVersion v = versions
                 .findByAttachmentIdAndVersion(a.getId(), version)
                 .orElseThrow(() -> new NotFoundException("첨부 버전 없음: " + attachmentId + " v" + version));
-        return new DownloadItem(a, v.getContentType(), v.getSizeBytes(),
-                storage.open(v.getStorageBackend(), v.getStorageBucket(),
-                        v.getStorageKey(), v.getStorageVersion()));
+        return new DownloadItem(a, v.getContentType(), v.getSizeBytes(), v.storedObject());
     }
 
     /**
@@ -340,8 +340,27 @@ public class AttachmentService {
         Page page = pages.getOwned(a.getPageId());
         spaces.require(userId, page.getSpaceId(), WikiAction.VIEW);
         effective.requireView(userId, page);
-        return new DownloadItem(a, storage.open(a.getStorageBackend(), a.getStorageBucket(),
-                a.getStorageKey(), a.getStorageVersion()));
+        return new DownloadItem(a, a.getContentType(), a.getSizeBytes(), new StoredObject(
+                a.getStorageBackend(), a.getStorageBucket(), a.getStorageKey(), a.getStorageVersion()));
+    }
+
+    /**
+     * 내려보낼 바이트 — 권한 판정(download·downloadVersion·inline)을 통과한 항목만 받는다.
+     * 저장소 연결은 여기서 연다(예전에는 판정 중에 열어, 415로 끝나는 inline 요청이 S3 스트림을 열어 둔 채 버렸다).
+     */
+    public InputStream openContent(DownloadItem item) {
+        StoredObject at = item.location();
+        try {
+            return storage.open(at.backend(), at.bucket(), at.key(), at.version()).getInputStream();
+        } catch (IOException e) {
+            throw new UncheckedIOException("첨부 읽기 실패", e);
+        }
+    }
+
+    /** {@link #openContent(DownloadItem)}의 부분 읽기 — [start, start+length) 구간만 저장소에서 스트리밍한다. */
+    public InputStream openContent(DownloadItem item, long start, long length) {
+        StoredObject at = item.location();
+        return storage.openRange(at.backend(), at.bucket(), at.key(), at.version(), start, length);
     }
 
     /**
@@ -425,9 +444,6 @@ public class AttachmentService {
      * 내려보낼 것 — 메타는 현재 첨부지만 내용 정보(타입·크기)는 **그 버전의 것**이다.
      * 지난 버전을 현재 메타로 내려보내면 크기가 어긋나 브라우저가 잘린 파일을 받는다.
      */
-    public record DownloadItem(Attachment meta, String contentType, long sizeBytes, Resource resource) {
-        public DownloadItem(Attachment meta, Resource resource) {
-            this(meta, meta.getContentType(), meta.getSizeBytes(), resource);
-        }
+    public record DownloadItem(Attachment meta, String contentType, long sizeBytes, StoredObject location) {
     }
 }

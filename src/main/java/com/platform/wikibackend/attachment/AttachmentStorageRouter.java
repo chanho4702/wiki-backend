@@ -40,6 +40,11 @@ public class AttachmentStorageRouter {
         return require(backend).open(bucket, key, version);
     }
 
+    public InputStream openRange(StorageBackend backend, String bucket, String key, String version,
+                                 long start, long length) {
+        return require(backend).openRange(bucket, key, version, start, length);
+    }
+
     /** 신규 쓰기가 가는 저장소 — 이관 프리플라이트(storage-info)가 읽는다. */
     public StorageBackend writeBackend() {
         return writeBackend;

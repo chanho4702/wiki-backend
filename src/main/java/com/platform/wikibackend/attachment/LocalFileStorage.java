@@ -64,6 +64,22 @@ public class LocalFileStorage implements AttachmentStorage {
         return new FileSystemResource(resolve(key));
     }
 
+    @Override
+    public InputStream openRange(String bucket, String key, String version, long start, long length) {
+        try {
+            FileChannel channel = FileChannel.open(resolve(key), StandardOpenOption.READ);
+            try {
+                channel.position(start);
+                return new BoundedInputStream(Channels.newInputStream(channel), length);
+            } catch (IOException | RuntimeException e) {
+                channel.close();
+                throw e;
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("첨부 부분 읽기 실패", e);
+        }
+    }
+
     /** 실패는 무해(고아 파일) — 호출부가 WARN 로그. */
     @Override
     public boolean delete(String bucket, String key, String version) {

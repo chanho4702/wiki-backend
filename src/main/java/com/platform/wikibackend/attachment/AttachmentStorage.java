@@ -12,6 +12,12 @@ public interface AttachmentStorage {
 
     Resource open(String bucket, String key, String version);
 
+    /**
+     * 객체의 [start, start+length) 구간만 스트림으로 연다(HTTP Range — 동영상 탐색). 전체를 메모리에 올리지 않고,
+     * 앞부분을 읽어 버리지도 않는다(로컬은 파일 위치 이동, S3는 GetObject Range). 범위 검증은 호출부 몫이다.
+     */
+    InputStream openRange(String bucket, String key, String version, long start, long length);
+
     boolean delete(String bucket, String key, String version);
 
     // ── 멀티파트(이관 대형 첨부, WIKI-2 W2) ──

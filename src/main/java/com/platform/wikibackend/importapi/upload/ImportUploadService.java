@@ -256,7 +256,7 @@ public class ImportUploadService {
         try {
             InputStream source = body;
             if (partNumber == 1) {
-                byte[] header = body.readNBytes(16);
+                byte[] header = body.readNBytes(AttachmentService.SNIFF_HEADER_BYTES);
                 detected = AttachmentService.detectContentType(header);
                 source = new SequenceInputStream(new ByteArrayInputStream(header), body);
             }
@@ -494,7 +494,7 @@ public class ImportUploadService {
         }
         WikiImportResponses.AttachmentRegistered registered;
         try {
-            // 형식: proxy는 첫 파트에서 판정해 세션에 있다. presigned는 바이트가 위키를 지나지 않아 재읽기의 앞 16바이트로
+            // 형식: proxy는 첫 파트에서 판정해 세션에 있다. presigned는 바이트가 위키를 지나지 않아 재읽기의 앞 64바이트(SNIFF_HEADER_BYTES)로
             // 판정한다(Codex 61 P1: 전부 octet-stream이 되어 이미지·PDF가 인라인 표시에서 거부되던 결함).
             String contentType = s.getContentType() != null ? s.getContentType()
                     : detected != null ? detected : "application/octet-stream";
@@ -568,7 +568,7 @@ public class ImportUploadService {
         MessageDigest digest = RunningDigests.newDigest();
         Resource resource = storage.open(stored.backend(), stored.bucket(), stored.key(), stored.version());
         try (InputStream in = new DigestInputStream(resource.getInputStream(), digest)) {
-            byte[] header = in.readNBytes(16); // 형식 판정용 — 지문에는 DigestInputStream이 함께 넣는다
+            byte[] header = in.readNBytes(AttachmentService.SNIFF_HEADER_BYTES); // 형식 판정용 — 지문에는 DigestInputStream이 함께 넣는다
             long size = header.length;
             byte[] buffer = new byte[64 * 1024];
             int n;

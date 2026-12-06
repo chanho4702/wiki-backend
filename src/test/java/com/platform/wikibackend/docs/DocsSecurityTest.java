@@ -109,6 +109,44 @@ class DocsSecurityTest {
                 .andExpect(jsonPath("$.data.search.total").value(0));
     }
 
+    /**
+     * 공개 인스턴스의 첨부 서빙은 팀 위키와 같은 컨트롤러다 — 동영상 인라인·Range·CSP sandbox가 그대로 적용되고,
+     * 익명은 읽기만 된다.
+     */
+    @Test
+    void 익명_첨부_인라인은_팀_위키와_같은_Range와_보안_헤더를_준다() throws Exception {
+        jdbc.update("delete from attachment_version");
+        jdbc.update("delete from attachment");
+        Space space = spaces.save(Space.of("docs", "정리", null, 1L));
+        Page page = pages.save(Page.of(space.getId(), null, "영상", "본문", 1L));
+        byte[] mp4 = java.util.Arrays.copyOf(new byte[]{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}, 64);
+
+        // 익명은 첨부를 올리지 못한다
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .multipart("/api/wiki/pages/" + page.getId() + "/attachments")
+                        .file(new org.springframework.mock.web.MockMultipartFile("file", "v.mp4", "video/mp4", mp4)))
+                .andExpect(status().isForbidden());
+        String body = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .multipart("/api/wiki/pages/" + page.getId() + "/attachments")
+                        .file(new org.springframework.mock.web.MockMultipartFile("file", "v.mp4", "video/mp4", mp4))
+                        .header(TOKEN_HEADER, "test-token"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.contentType").value("video/mp4"))
+                .andReturn().getResponse().getContentAsString();
+        long id = com.jayway.jsonpath.JsonPath.parse(body).read("$.id", Long.class);
+
+        mvc.perform(get("/api/wiki/attachments/" + id + "/inline").header("Range", "bytes=4-7"))
+                .andExpect(status().isPartialContent())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("Content-Range", "bytes 4-7/64"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("Content-Security-Policy", "sandbox"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("X-Content-Type-Options", "nosniff"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                        .bytes(new byte[]{'f', 't', 'y', 'p'}));
+    }
+
     // ── 쓰기: 웹에서는 전부 막힌다 ──
 
     @Test

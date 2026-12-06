@@ -5,7 +5,7 @@ public final class AttachmentReferences {
     private AttachmentReferences() {
     }
 
-    /** 본문에 박히는 인라인 참조 — 화면이 인증 fetch로 받아 Blob으로 그린다. 이미지·PDF만 허용된다. */
+    /** 본문에 박히는 인라인 참조 — 화면이 인증 fetch로 받아 Blob으로 그린다. 이미지·PDF·동영상·오디오만 허용된다(AttachmentMediaTypes). */
     public static String inlineUrl(long attachmentId) {
         return "/api/wiki/attachments/" + attachmentId + "/inline";
     }

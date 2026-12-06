@@ -116,6 +116,22 @@ public class S3AttachmentStorage implements AttachmentStorage, AttachmentObjectI
         }
     }
 
+    /**
+     * GetObject에 Range를 실어 저장소가 그 구간만 보내게 한다 — 앞부분을 받아 버리지 않는다.
+     * BoundedInputStream으로 한 번 더 감싸 저장소가 범위를 무시하고 전체를 보내도 응답 길이(Content-Length)를 넘지 않게 한다.
+     */
+    @Override
+    public InputStream openRange(String bucket, String key, String version, long start, long length) {
+        try {
+            GetObjectRequest.Builder request = GetObjectRequest.builder().bucket(requireBucket(bucket)).key(key)
+                    .range("bytes=" + start + "-" + (start + length - 1));
+            if (version != null && !version.isBlank()) request.versionId(version);
+            return new BoundedInputStream(client.getObject(request.build()), length);
+        } catch (RuntimeException e) {
+            throw new ServiceUnavailableException("S3 첨부 조회 실패", e);
+        }
+    }
+
     @Override
     public boolean delete(String bucket, String key, String version) {
         try {
