@@ -12,6 +12,7 @@ import com.platform.wikibackend.attachment.ListedObject;
 import com.platform.wikibackend.attachment.StorageBackend;
 import com.platform.wikibackend.permission.GlobalAdminGuard;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
@@ -41,9 +42,12 @@ import java.util.regex.Pattern;
  * 보이고, 스캔 도중 생긴 행은 객체 목록에 안 잡혔을 수 있다. 저장 키는 접두 없는 UUID라 "임시 업로드
  * 접두"로 거를 수 없으므로, 최근 {@link #GRACE} 안의 객체·행은 판정에서 뺀다.
  *
- * <p><b>예산.</b> 행 키는 메모리 맵(행 수에 비례, 수만 건 규모 가정)이고 객체는 스트리밍한다. 객체 상한
- * ({@code maxObjects})·시간 예산({@link #TIME_BUDGET}, 게이트웨이 응답 상한 10초 안)에 걸리면
- * {@code truncated}이고, 목록이 키 오름차순이므로 마지막으로 본 키 뒤의 행은 dangling 판정을 보류한다.
+ * <p><b>예산.</b> 행 키는 메모리 맵(행 수에 비례)이고 객체는 스트리밍한다. 행은 키셋 페이지를 바로 맵에 넣고
+ * (중간 목록 없음), 행 수가 {@code maxRows}(기본 {@link #DEFAULT_MAX_ROWS}, 행당 수백 바이트)를 넘으면 <b>거절</b>한다 —
+ * 일부 행만 대조하면 안 읽은 행이 참조하는 객체가 고아로 잘못 잡혀 삭제 단계에서 유실로 이어지므로 truncated로
+ * 이어 가지 않는다. 객체 상한({@code maxObjects})·시간 예산({@link #TIME_BUDGET}, 행 적재 시간 포함 —
+ * 게이트웨이 응답 상한 10초 안)에 걸리면 {@code truncated}이고, 목록이 키 오름차순이므로 마지막으로 본 키
+ * 뒤의 행은 dangling 판정을 보류한다.
  */
 @Service
 public class AttachmentOrphanReportService {
@@ -54,6 +58,8 @@ public class AttachmentOrphanReportService {
     static final int MAX_MAX_OBJECTS = 1_000_000;
     static final Duration GRACE = Duration.ofHours(1);
     static final Duration TIME_BUDGET = Duration.ofSeconds(8);
+    /** 행 키 맵 상한 — 운영 wiki mem_limit(기본 768m)에서 행당 약 400B로 잡아 수십 MB 안. */
+    static final int DEFAULT_MAX_ROWS = 200_000;
 
     private static final Pattern UUID_KEY =
             Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
@@ -61,12 +67,17 @@ public class AttachmentOrphanReportService {
     private final GlobalAdminGuard globalAdmin;
     private final AttachmentInventoryRepository rows;
     private final ObjectProvider<AttachmentObjectInventory> inventory;
+    /** 테스트가 작은 값으로 경계를 탄다(final 아님). */
+    private int maxRows;
 
     public AttachmentOrphanReportService(GlobalAdminGuard globalAdmin, AttachmentInventoryRepository rows,
-                                         ObjectProvider<AttachmentObjectInventory> inventory) {
+                                         ObjectProvider<AttachmentObjectInventory> inventory,
+                                         @Value("${platform.wiki.attachment-orphans.max-rows:" + DEFAULT_MAX_ROWS + "}")
+                                         int maxRows) {
         this.globalAdmin = globalAdmin;
         this.rows = rows;
         this.inventory = inventory;
+        this.maxRows = maxRows;
     }
 
     public AttachmentOrphanReport report(long userId, Integer limitParam, Integer maxObjectsParam) {
@@ -78,23 +89,19 @@ public class AttachmentOrphanReportService {
         int limit = clamp(limitParam, DEFAULT_LIMIT, MAX_LIMIT);
         int maxObjects = clamp(maxObjectsParam, DEFAULT_MAX_OBJECTS, MAX_MAX_OBJECTS);
         Instant scannedAt = Instant.now();
+        // 시간 예산은 행 적재 전부터 잰다 — 적재가 길면 객체 스캔이 곧바로 truncated로 끝나 게이트웨이 10초 안에 응답한다.
+        long deadline = System.nanoTime() + TIME_BUDGET.toNanos();
         Instant cutoff = scannedAt.minus(GRACE);
         String bucketName = bucket.bucket();
 
         // 1) 행 키 — 백엔드·버킷과 무관하게 모든 키를 "참조"로 둔다(보수적: 어떤 행이든 가리키면 고아 아님).
-        Map<String, List<Row>> unseen = new HashMap<>();
-        long rowsTotal = 0;
-        long localRows = 0;
-        long otherBucketRows = 0;
-        for (Row row : allRows()) {
-            unseen.computeIfAbsent(row.key(), k -> new ArrayList<>(1)).add(row);
-            if (row.backend() != StorageBackend.S3) localRows++;
-            else if (!bucketName.equals(row.bucket())) otherBucketRows++;
-            else rowsTotal++;
-        }
+        RowKeys keys = loadRowKeys(bucketName);
+        Map<String, List<Row>> unseen = keys.byKey();
+        long rowsTotal = keys.thisBucket();
+        long localRows = keys.local();
+        long otherBucketRows = keys.otherBucket();
 
         // 2) 객체 스트리밍 — 짝이 맞으면 맵에서 지운다. 남는 것이 dangling 후보다.
-        long deadline = System.nanoTime() + TIME_BUDGET.toNanos();
         long[] objectsTotal = {0};
         long[] orphanCount = {0};
         long[] orphanBytes = {0};
@@ -179,8 +186,12 @@ public class AttachmentOrphanReportService {
         notes.add("버전 관리 버킷이면 현재 버전만 본다(이전 버전·삭제 마커 미포함). storage_version 일치는 확인하지 않는다.");
         notes.add("purgedPageRows: 운영 PostgreSQL은 page·attachment FK가 ON DELETE CASCADE라 보통 0이다. "
                 + "영구 삭제 뒤 객체 삭제가 실패한 몫은 orphanObjects에 나타난다.");
-        notes.add("메모리: 행 키 전체(" + unseen.size() + "건 미매칭 포함)를 맵에 올린다 — 수만 건 규모 가정. "
-                + "객체는 스트리밍, 상한 maxObjects=" + maxObjects + "·시간 " + TIME_BUDGET.toSeconds() + "초.");
+        notes.add("page-missing 행이 이 버킷을 가리키고 객체도 없으면 danglingRows와 purgedPageRows 양쪽에 나온다 — "
+                + "두 묶음의 count를 합산하거나 둘 다 처리하지 말 것.");
+        notes.add("메모리: 읽은 행 " + keys.total() + "건(현재 첨부 + 지난 버전, 모든 저장소)의 키를 맵에 올렸고, "
+                + "객체와 짝이 맞지 않은 키 " + unseen.size() + "개가 남았다. 행 상한 maxRows=" + maxRows
+                + "(넘으면 거절). 객체는 스트리밍, 상한 maxObjects=" + maxObjects + "·시간 "
+                + TIME_BUDGET.toSeconds() + "초(행 적재 포함).");
         if (truncated[0]) {
             notes.add("truncated — 버킷 끝까지 보지 못했다(마지막 키 " + lastKey[0] + "). 그 뒤 구간의 행 "
                     + undeterminedRows + "건은 dangling 판정을 보류했다. 게이트웨이를 거치지 않고 다시 부르거나 "
@@ -194,19 +205,42 @@ public class AttachmentOrphanReportService {
                 notes);
     }
 
-    private List<Row> allRows() {
-        List<Row> all = new ArrayList<>();
+    /** 행 키 맵과 분류 수. */
+    private record RowKeys(Map<String, List<Row>> byKey, long total, long thisBucket, long local, long otherBucket) {
+    }
+
+    /**
+     * 키셋 페이지를 받는 대로 맵에 넣는다 — 전체 행 목록을 따로 만들지 않아 순간 사본이 페이지 하나(5천 행)뿐이다.
+     * 키 하나에 행이 하나인 경우가 대부분이라 값은 불변 단건 목록으로 두고, 겹칠 때만 늘린다.
+     */
+    private RowKeys loadRowKeys(String bucketName) {
+        Map<String, List<Row>> byKey = new HashMap<>();
+        long[] counts = new long[4]; // total, thisBucket, local, otherBucket
+        java.util.function.Consumer<Row> add = row -> {
+            if (++counts[0] > maxRows) {
+                throw new ConflictException("첨부 행이 리포트 상한(" + maxRows + "건)을 넘어 고아 리포트를 만들 수 없습니다");
+            }
+            byKey.merge(row.key(), List.of(row), (had, one) -> {
+                List<Row> grown = new ArrayList<>(had.size() + 1);
+                grown.addAll(had);
+                grown.addAll(one);
+                return grown;
+            });
+            if (row.backend() != StorageBackend.S3) counts[2]++;
+            else if (!bucketName.equals(row.bucket())) counts[3]++;
+            else counts[1]++;
+        };
         long after = 0;
         for (List<Row> page = rows.currentRows(after); !page.isEmpty(); page = rows.currentRows(after)) {
-            all.addAll(page);
+            page.forEach(add);
             after = page.getLast().rowId();
         }
         after = 0;
         for (List<Row> page = rows.versionRows(after); !page.isEmpty(); page = rows.versionRows(after)) {
-            all.addAll(page);
+            page.forEach(add);
             after = page.getLast().rowId();
         }
-        return all;
+        return new RowKeys(byKey, counts[0], counts[1], counts[2], counts[3]);
     }
 
     private static boolean isFresh(ListedObject o, Instant cutoff) {

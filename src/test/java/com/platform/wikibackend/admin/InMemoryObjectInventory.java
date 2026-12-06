@@ -21,8 +21,16 @@ class InMemoryObjectInventory implements AttachmentObjectInventory {
         objects.put(key, new ListedObject(key, size, lastModified));
     }
 
+    private RuntimeException failure;
+
     void clear() {
         objects.clear();
+        failure = null;
+    }
+
+    /** 다음 목록 조회가 이 예외로 실패한다(S3 장애 재현). */
+    void failWith(RuntimeException e) {
+        failure = e;
     }
 
     @Override
@@ -32,6 +40,7 @@ class InMemoryObjectInventory implements AttachmentObjectInventory {
 
     @Override
     public void forEachObject(Predicate<ListedObject> sink) {
+        if (failure != null) throw failure;
         for (ListedObject o : objects.values()) {
             if (!sink.test(o)) return;
         }

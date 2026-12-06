@@ -20,6 +20,8 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
+import com.platform.common.error.ServiceUnavailableException;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -30,6 +32,8 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 
 import static com.platform.wikibackend.TestAuth.asUser;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -69,6 +73,7 @@ class AttachmentOrphanReportApiTest {
     @Autowired AttachmentVersionRepository versions;
     @Autowired FakePermissionClient perms;
     @Autowired InMemoryObjectInventory bucket;
+    @Autowired AttachmentOrphanReportService service;
 
     MockMvc mvc;
     Page page;
@@ -139,7 +144,45 @@ class AttachmentOrphanReportApiTest {
                 .andExpect(jsonPath("$.purgedPageRows.sample[0].pageId").value(gone.getId()))
                 .andExpect(jsonPath("$.purgedPageRows.sample[0].key").value("k-purged"))
                 .andExpect(jsonPath("$.purgedPageRows.sample[0].reason").value("page-missing"))
-                .andExpect(jsonPath("$.notes").isArray());
+                .andExpect(jsonPath("$.notes").isArray())
+                // 행 7건(paired·지난 버전·dangling·k-new-row·k-local·k-other·purged), 짝 못 찾은 키 4개(dangling·new-row·local·other)
+                .andExpect(jsonPath("$.notes", hasItem(containsString("읽은 행 7건"))))
+                .andExpect(jsonPath("$.notes", hasItem(containsString("객체와 짝이 맞지 않은 키 4개"))));
+    }
+
+    /**
+     * 행 키는 메모리 맵에 올라간다 — 상한을 넘으면 거절한다. 일부 행만 읽고 대조하면 안 읽은 행이 참조하는 객체가
+     * 고아로 잘못 잡히므로(삭제 단계에서 데이터 유실) truncated로 이어 가지 않는다.
+     */
+    @Test
+    void 행_수가_상한을_넘으면_리포트를_거절한다() throws Exception {
+        s3Row(page.getId(), "r-1");
+        s3Row(page.getId(), "r-2");
+        s3Row(page.getId(), "r-3");
+        Object previous = ReflectionTestUtils.getField(service, "maxRows");
+        ReflectionTestUtils.setField(service, "maxRows", 2);
+        try {
+            mvc.perform(get(PATH).with(asUser(ADMIN, "Alice")))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error", containsString("상한(2건)")));
+            ReflectionTestUtils.setField(service, "maxRows", 3);
+            mvc.perform(get(PATH).with(asUser(ADMIN, "Alice")))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.danglingRows.count").value(3));
+        } finally {
+            ReflectionTestUtils.setField(service, "maxRows", previous);
+        }
+    }
+
+    /** S3 목록이 실패하면 빈 결과로 삼키지 않고 503이다. */
+    @Test
+    void 버킷_목록이_실패하면_503이다() throws Exception {
+        bucket.put("k", 1, OLD);
+        bucket.failWith(new ServiceUnavailableException("S3 첨부 목록 조회 실패"));
+
+        mvc.perform(get(PATH).with(asUser(ADMIN, "Alice")))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.error").value("S3 첨부 목록 조회 실패"));
     }
 
     @Test

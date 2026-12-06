@@ -373,11 +373,11 @@ class OpenApiDocsTest {
 
     @Test
     void 충돌을_던지는_자리_수가_고정되어_있다() throws Exception {
-        // 31 = 공개 표면 14 + 이관 업로드 세션 12(ImportUploadService) + 이관 본문 교체 expectedVersion 1(ImportedPageWriter)
+        // 32 = 공개 표면 15(고아 리포트 2: S3 꺼짐·행 상한 초과) + 이관 업로드 세션 12(ImportUploadService) + 이관 본문 교체 expectedVersion 1(ImportedPageWriter)
         //      + 이관 문서 이동 expectedVersion 1(PageMoveService.moveImported — /internal 전용) + 이관 삭제 전파 3(TrashService.trashImported)
         // — 뒤의 둘은 /internal 경로라 springdoc에서 빠져 문서 대상이 아니다.
-        assertThat(countInMainSources("new ConflictException(", "")).isEqualTo(31);
-        assertThat(countInMainSources("new ConflictException(", "ImportUploadService.java")).isEqualTo(19);
+        assertThat(countInMainSources("new ConflictException(", "")).isEqualTo(32);
+        assertThat(countInMainSources("new ConflictException(", "ImportUploadService.java")).isEqualTo(20);
         // 던지는 쪽이 FQN을 쓴다(new com.platform...MoveImpactException) — 이름 형태에 기대지 않고
         // 클래스명으로 센다. 선언 파일 자체(생성자)는 빼야 실제 throw 자리만 남는다.
         assertThat(countInMainSources("MoveImpactException(", "MoveImpactException.java")).isEqualTo(1);
