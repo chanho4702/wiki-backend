@@ -54,6 +54,7 @@ class DraftVisibilityTest {
     @Autowired FakePermissionClient perms;
     @Autowired JdbcTemplate jdbc;
     @Autowired ObjectMapper json;
+    @Autowired com.platform.wikibackend.repository.CollaborationDraftMetadataRepository collabDrafts;
     MockMvc mvc;
     Space space;
 
@@ -64,6 +65,7 @@ class DraftVisibilityTest {
         spaceWatches.deleteAll();
         jdbc.update("delete from page_revision");
         jdbc.update("delete from page_watch");
+        collabDrafts.deleteAll();
         TestPages.deleteAll(jdbc);
         spaces.deleteAll();
         perms.reset();
@@ -136,6 +138,66 @@ class DraftVisibilityTest {
 
         assertThat(notifications.findByUserIdAndReadAtIsNull(READER)).hasSize(1);
         open(READER, draft).andExpect(status().isOk());
+    }
+
+    // ── 초안은 볼 수 있는 사람에게도 알리지 않는다(WIKI-3) ──
+    // 위 테스트의 READER는 초안을 못 봐서 열람 판정만으로도 빠진다. 스페이스·전역 관리자는 초안을 볼 수 있으므로
+    // "게시 전에는 알림을 보내지 않는다"(2026-10-18 결정)는 열람권이 아니라 상태로 막아야 한다.
+
+    @Test
+    void 초안에_새로_멘션된_관리자에게도_알리지_않는다() throws Exception {
+        long draft = create(AUTHOR, null, "멘션 초안", "draft");
+        update(AUTHOR, draft, "멘션 초안",
+                "[@관리자](user:" + SPACE_ADMIN + ") [@전역](user:" + GLOBAL_ADMIN + ")", 1);
+
+        assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN)).isEmpty();
+        assertThat(notifications.findByUserIdAndReadAtIsNull(GLOBAL_ADMIN)).isEmpty();
+    }
+
+    @Test
+    void 초안_수정은_스페이스를_구독한_관리자에게도_알리지_않는다() throws Exception {
+        mvc.perform(put("/api/wiki/spaces/{id}/watch", space.getId()).with(asUser(SPACE_ADMIN, "Admin")))
+                .andExpect(status().isOk());
+        long draft = create(AUTHOR, null, "구독 초안", "draft");
+        update(AUTHOR, draft, "구독 초안", "고쳤다", 1);
+
+        assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN)).isEmpty();
+
+        // 게시는 기다리던 사건이다 — 그때는 간다(PAGE_PUBLISHED 한 건)
+        mvc.perform(post("/api/wiki/pages/{id}/publish", draft).with(asUser(AUTHOR, "Author")))
+                .andExpect(status().isOk());
+        assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN))
+                .extracting(n -> n.getType())
+                .containsExactly(com.platform.wikibackend.domain.Notification.Type.PAGE_PUBLISHED);
+    }
+
+    @Test
+    void 초안의_공동_편집_커밋도_멘션_알림을_보내지_않는다() throws Exception {
+        long draft = create(AUTHOR, null, "공동 초안", "draft");
+        collabDrafts.save(com.platform.wikibackend.domain.CollaborationDraftMetadata.of(draft, 1, 1));
+
+        mvc.perform(put("/api/wiki/pages/{id}/collaboration-draft", draft).with(asUser(AUTHOR, "Author"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"공동 초안\",\"content\":\"[@관리자](user:" + SPACE_ADMIN
+                                + ")\",\"expectedPageVersion\":1,\"expectedGeneration\":1}"))
+                .andExpect(status().isOk());
+
+        assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN)).isEmpty();
+    }
+
+    @Test
+    void 초안의_댓글도_멘션_구독_알림을_보내지_않는다() throws Exception {
+        mvc.perform(put("/api/wiki/spaces/{id}/watch", space.getId()).with(asUser(GLOBAL_ADMIN, "Global")))
+                .andExpect(status().isOk());
+        long draft = create(AUTHOR, null, "댓글 초안", "draft");
+
+        mvc.perform(post("/api/wiki/pages/{id}/comments", draft).with(asUser(AUTHOR, "Author"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"body\":\"[@관리자](user:" + SPACE_ADMIN + ") 봐 주세요\"}"))
+                .andExpect(status().is2xxSuccessful());
+
+        assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN)).isEmpty();
+        assertThat(notifications.findByUserIdAndReadAtIsNull(GLOBAL_ADMIN)).isEmpty();
     }
 
     @Test
