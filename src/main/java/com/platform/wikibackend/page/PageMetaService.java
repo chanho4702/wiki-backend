@@ -108,6 +108,9 @@ public class PageMetaService {
         if (p.getStatus() == com.platform.wikibackend.domain.PageStatus.DRAFT) {
             throw new IllegalArgumentException("초안은 공유할 수 없습니다. 게시한 뒤 공유하세요");
         }
+        if (effective.hasDraftInChain(pageId)) {
+            throw new IllegalArgumentException("초안 아래에 있는 문서는 공유할 수 없습니다. 상위 초안을 게시한 뒤 공유하세요");
+        }
         int delivered = notificationService.share(userId, p, req.userIds(), req.note());
         return new ShareResponse(delivered);
     }

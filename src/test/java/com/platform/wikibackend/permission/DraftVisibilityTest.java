@@ -261,6 +261,47 @@ class DraftVisibilityTest {
         assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN)).isEmpty();
     }
 
+    // ── 초안 아래의 게시 문서도 알리지 않는다(2026-12-12 사용자 결정, WIKI-3) ──
+    // 하위는 초안과 함께 가려지지만 관리자는 볼 수 있어, 문서 자신의 상태만 보면 관리자에게 샌다.
+
+    @Test
+    void 초안_아래_게시_문서도_상위를_게시하기_전에는_알리지_않는다() throws Exception {
+        mvc.perform(put("/api/wiki/spaces/{id}/watch", space.getId()).with(asUser(SPACE_ADMIN, "Admin")))
+                .andExpect(status().isOk());
+        long draft = create(AUTHOR, null, "상위 초안", "draft");
+        long mid = create(AUTHOR, draft, "중간 게시", "published");
+        long leaf = create(AUTHOR, mid, "손자 게시", "published"); // 바로 위가 아니라 조상이 초안인 경우
+        update(AUTHOR, leaf, mid, "손자 게시", "[@전역](user:" + GLOBAL_ADMIN + ")", 1);
+        mvc.perform(post("/api/wiki/pages/{id}/comments", leaf).with(asUser(AUTHOR, "Author"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"body\":\"[@관리자](user:" + SPACE_ADMIN + ") 봐 주세요\"}"))
+                .andExpect(status().is2xxSuccessful());
+
+        assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN)).isEmpty();
+        assertThat(notifications.findByUserIdAndReadAtIsNull(GLOBAL_ADMIN)).isEmpty();
+
+        // 상위를 게시하면 하위도 평소대로 알린다
+        mvc.perform(post("/api/wiki/pages/{id}/publish", draft).with(asUser(AUTHOR, "Author")))
+                .andExpect(status().isOk());
+        notifications.deleteAll();
+        update(AUTHOR, leaf, mid, "손자 게시", "다시 고쳤다", 2);
+        assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN))
+                .extracting(n -> n.getPageId()).containsExactly(leaf);
+    }
+
+    @Test
+    void 초안_아래_게시_문서의_공유는_이유를_알리며_거부된다() throws Exception {
+        long draft = create(AUTHOR, null, "공유 상위 초안", "draft");
+        long child = create(AUTHOR, draft, "공유 하위", "published");
+
+        mvc.perform(post("/api/wiki/pages/{id}/share", child).with(asUser(AUTHOR, "Author"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userIds\":[" + READER + "," + SPACE_ADMIN + "]}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("초안 아래에 있는 문서는 공유할 수 없습니다. 상위 초안을 게시한 뒤 공유하세요"));
+        assertThat(notifications.findByUserIdAndReadAtIsNull(SPACE_ADMIN)).isEmpty();
+    }
+
     // ── 내 초안 목록·편집 가능 여부(프론트 계약 2026-10-18) ──
 
     @Test
@@ -344,10 +385,15 @@ class DraftVisibilityTest {
     }
 
     private void update(long userId, long pageId, String title, String content, int expectedVersion) throws Exception {
+        update(userId, pageId, null, title, content, expectedVersion);
+    }
+
+    private void update(long userId, long pageId, Long parentId, String title, String content, int expectedVersion)
+            throws Exception {
         mvc.perform(put("/api/wiki/pages/{id}", pageId).with(asUser(userId, "u" + userId))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"title\":\"" + title + "\",\"content\":\"" + content
-                                + "\",\"expectedVersion\":" + expectedVersion + "}"))
+                                + "\",\"parentId\":" + parentId + ",\"expectedVersion\":" + expectedVersion + "}"))
                 .andExpect(status().isOk());
     }
 

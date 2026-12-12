@@ -226,6 +226,14 @@ public class EffectivePermissionService {
         }
     }
 
+    /**
+     * 이 문서나 조상 중에 초안이 있는가 — 누가 보느냐와 무관한 "아직 게시 전" 판정(WIKI-3).
+     * 하위는 초안과 함께 가려지지만 작성자·관리자는 볼 수 있어, 알림·공유는 열람권이 아니라 이 값으로 막는다.
+     */
+    public boolean hasDraftInChain(long pageId) {
+        return !chainIndex(List.of(pageId)).drafts().isEmpty();
+    }
+
     private Principals principalsOf(long userId) {
         return new Principals(userId, teams, permissions);
     }

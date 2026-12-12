@@ -168,7 +168,7 @@ public class NotificationService {
     }
 
     private boolean deliverShared(long userId, Page page, long actorId, String note) {
-        if (!notifiable(page)) return false; // 호출부(PageMetaService.share)가 초안 공유를 400으로 먼저 거부한다 — 방어선
+        if (!notifiable(page)) return false; // 호출부(PageMetaService.share)가 게시 전 공유를 400으로 먼저 거부한다 — 방어선
         try {
             if (!isVisible(userId, page)) return false;
         } catch (ServiceUnavailableException e) {
@@ -185,13 +185,15 @@ public class NotificationService {
      * 볼 수 있으므로 아래의 열람 판정만으로는 그 사람들에게 멘션·구독·댓글 알림이 샌다 — 상태로 따로 막는다.
      * 구독·멘션·댓글·게시 알림이 모두 deliver를 지나므로 여기 한 곳이 관문이다(onPagePublished는 상태를 바꾼
      * 뒤 부르므로 통과한다). 초안 시절의 멘션은 게시 때 되살리지 않는다 — onPagePublished의 기존 결정 그대로.
+     *
+     * 조상이 초안이면 자신이 게시 상태여도 알리지 않는다(2026-12-12 사용자 결정) — 하위는 초안과 함께 가려진다.
      */
-    static boolean notifiable(Page page) {
-        return page.getStatus() == PageStatus.PUBLISHED;
+    private boolean notifiable(Page page) {
+        return page.getStatus() == PageStatus.PUBLISHED && !effective.hasDraftInChain(page.getId());
     }
 
     private void deliver(long userId, Notification.Type type, Page page, long actorId, ViewJudge judge) {
-        if (!notifiable(page)) return;
+        if (!judge.notifiable()) return;
         // 제한 변경 직후의 알림도 제목·경로를 노출하므로 저장 전에 수신자별 space+page VIEW를 확인한다.
         // org가 일시 불능이면 본문 업데이트까지 롤백하지 않고 그 알림만 fail-closed로 건너뛴다.
         try {
@@ -299,9 +301,16 @@ public class NotificationService {
     private final class ViewJudge {
         private final Page page;
         private java.util.function.LongPredicate effectiveJudge;
+        private Boolean notifiable;
 
         ViewJudge(Page page) {
             this.page = page;
+        }
+
+        /** 게시 전 판정은 수신자와 무관하다 — 묶음에 한 번만 조회한다. */
+        boolean notifiable() {
+            if (notifiable == null) notifiable = NotificationService.this.notifiable(page);
+            return notifiable;
         }
 
         boolean visible(long userId) {
